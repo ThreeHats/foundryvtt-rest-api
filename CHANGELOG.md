@@ -1,6 +1,11 @@
 # Changelog
 
 All notable changes to the FoundryVTT REST API module are documented here.
+## [Unreleased]
+
+### Fixed
+- **Foundry v14 scene activation events**: listen to the supported `updateScene` hook and emit `scene-activate` only when `active` becomes true; the previous `activateScene` hook is not dispatched by Foundry core.
+
 ## [3.4.1] 2026-7-01
 
 ### Fixed
