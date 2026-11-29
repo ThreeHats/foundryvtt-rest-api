@@ -381,9 +381,16 @@ export function enableEventChannel(channel: string): void {
       reg("deleteWall", (wall: any) =>
         sendSceneEvent(wall.parent, "wall-delete", { wallId: wall.id })
       );
-      reg("activateScene", (scene: any) =>
-        sendSceneEvent(scene, "scene-activate", { name: scene.name })
-      );
+      // Foundry 14 does not expose an `activateScene` core hook. Scene
+      // activation updates the Scene document's active field, which emits the
+      // generic updateScene hook. Watch that supported hook and report only
+      // transitions to active so unrelated Scene edits do not look like a
+      // scene change.
+      reg("updateScene", (scene: any, changes: any) => {
+        if (changes?.active === true) {
+          sendSceneEvent(scene, "scene-activate", { name: scene.name });
+        }
+      });
       break;
 
     default:
