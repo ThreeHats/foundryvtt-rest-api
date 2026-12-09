@@ -5,7 +5,18 @@ import { resolveRequestUser, serializeWithPermission, assertWritePermission } fr
 
 export const router = new Router("effectsRouter");
 
-// List all available status effects (does not require init hook)
+// CONFIG.statusEffects is an Array on v12, v13 and v14. The Object branch is a guard only.
+function statusEffectList(): any[] {
+    const effects: any = CONFIG.statusEffects;
+    return Array.isArray(effects) ? effects : Object.values(effects ?? {});
+}
+
+function effectsWithStatus(actor: any, statusId: string): any[] {
+    return (actor.effects?.contents ?? Array.from(actor.effects ?? []))
+        .filter((e: any) => e.statuses?.has(statusId));
+}
+
+// Registered outside init: CONFIG is only read at call time.
 router.addRoute({
     actionType: "get-status-effects",
     handler: async (data, context) => {
@@ -13,7 +24,7 @@ router.addRoute({
         ModuleLogger.info(`Received get-status-effects request`);
 
         try {
-            const effects = (CONFIG.statusEffects || []).map((s: any) => ({
+            const effects = statusEffectList().map((s: any) => ({
                 id: s.id,
                 name: s.name || s.label || s.id,
                 icon: s.icon || s.img || null,
@@ -37,7 +48,6 @@ router.addRoute({
 
 Hooks.once('init', () => {
 
-    // Get all active effects on an actor
     router.addRoute({
         actionType: "get-effects",
         handler: async (data, context) => {
@@ -54,7 +64,6 @@ Hooks.once('init', () => {
                 const document: any = await fromUuid(uuid);
                 if (!document) throw new Error(`Document not found with UUID: ${uuid}`);
 
-                // Resolve to the actor (handle both actor and token UUIDs)
                 const actor = document.actor || document;
 
                 if (user) {
@@ -68,11 +77,13 @@ Hooks.once('init', () => {
                     id: e.id,
                     uuid: e.uuid,
                     name: e.name || e.label,
-                    icon: e.icon || e.img,
+                    // icon is a deprecated getter from v12 on.
+                    icon: e.img ?? e.icon,
                     disabled: e.disabled,
                     duration: e.duration,
                     statuses: Array.from(e.statuses || []),
-                    changes: e.changes || [],
+                    // v14 moved the changes into system.
+                    changes: e.system?.changes ?? e.changes ?? [],
                     origin: e.origin,
                 })) || [];
 
@@ -96,7 +107,6 @@ Hooks.once('init', () => {
         }
     });
 
-    // Add an active effect to an actor
     router.addRoute({
         actionType: "add-effect",
         handler: async (data, context) => {
@@ -123,37 +133,28 @@ Hooks.once('init', () => {
                 let createdEffect: any;
 
                 if (statusId) {
-                    // Apply a standard status effect
-                    const statusEffect = CONFIG.statusEffects?.find((s: any) => s.id === statusId);
+                    const statusEffect = statusEffectList().find((s: any) => s.id === statusId);
                     if (!statusEffect) {
-                        throw new Error(`Unknown status effect: '${statusId}'. Available: ${(CONFIG.statusEffects || []).map((s: any) => s.id).join(', ')}`);
+                        throw new Error(`Unknown status effect: '${statusId}'. Available: ${statusEffectList().map((s: any) => s.id).join(', ')}`);
                     }
 
-                    // Check if the actor already has this status
                     const existing = actor.effects?.find((e: any) => e.statuses?.has(statusId));
                     if (existing) {
                         throw new Error(`Actor '${actor.name}' already has status '${statusId}'`);
                     }
 
-                    // Use token toggle if available, otherwise create directly
-                    const token = document.documentName === "Token" ? document : null;
-                    if (token && token.object?.toggleActiveEffect) {
-                        await token.object.toggleActiveEffect(statusEffect, { active: true });
-                        createdEffect = actor.effects?.find((e: any) => e.statuses?.has(statusId));
-                    } else {
-                        // Create the effect directly on the actor
-                        const effectPayload = {
-                            name: (statusEffect as any).name || (statusEffect as any).label || statusId,
-                            icon: statusEffect.icon || (statusEffect as any).img,
-                            statuses: [statusId],
-                        };
-                        const created = await actor.createEmbeddedDocuments("ActiveEffect", [effectPayload]);
-                        createdEffect = created?.[0];
-                    }
+                    // toggleStatusEffect creates the effect with the static id of
+                    // the status (dnd5e: "dnd5eblinded0000"). A plain create gives
+                    // a second effect for the same status in dnd5e on v13.
+                    await actor.toggleStatusEffect(statusId, { active: true });
+                    // No effect is no error: a system can keep a status outside ActiveEffect.
+                    createdEffect = actor.effects?.find((e: any) => e.statuses?.has(statusId));
                 } else if (effectData) {
-                    // Create a custom ActiveEffect
                     const created = await actor.createEmbeddedDocuments("ActiveEffect", [effectData]);
                     createdEffect = created?.[0];
+                    if (!createdEffect) {
+                        throw new Error(`Could not create the effect on actor '${actor.name}'`);
+                    }
                 }
 
                 socketManager?.send({
@@ -165,7 +166,7 @@ Hooks.once('init', () => {
                             id: createdEffect.id,
                             uuid: createdEffect.uuid,
                             name: createdEffect.name || createdEffect.label,
-                            icon: createdEffect.icon || createdEffect.img,
+                            icon: createdEffect.img ?? createdEffect.icon,
                             statuses: Array.from(createdEffect.statuses || []),
                         } : null,
                     },
@@ -182,7 +183,6 @@ Hooks.once('init', () => {
         }
     });
 
-    // Remove an active effect from an actor
     router.addRoute({
         actionType: "remove-effect",
         handler: async (data, context) => {
@@ -206,32 +206,33 @@ Hooks.once('init', () => {
                     assertWritePermission(actor, user, "remove effects from");
                 }
 
-                let removedId: string | null = null;
+                let removedIds: string[] = [];
 
                 if (statusId) {
-                    // Find the effect by status ID
-                    const effect = actor.effects?.find((e: any) => e.statuses?.has(statusId));
-                    if (!effect) {
+                    const effects = effectsWithStatus(actor, statusId);
+                    if (!effects.length) {
                         throw new Error(`Status '${statusId}' not found on actor '${actor.name}'`);
                     }
+                    removedIds = effects.map((e: any) => e.id);
 
-                    // Use token toggle if available, otherwise delete directly
-                    const token = document.documentName === "Token" ? document : null;
-                    const statusEffect = CONFIG.statusEffects?.find((s: any) => s.id === statusId);
-                    if (token && token.object?.toggleActiveEffect && statusEffect) {
-                        await token.object.toggleActiveEffect(statusEffect, { active: false });
-                    } else {
-                        await actor.deleteEmbeddedDocuments("ActiveEffect", [effect.id]);
+                    // The toggle throws for a status that CONFIG does not have.
+                    const statusEffect = statusEffectList().find((s: any) => s.id === statusId);
+                    if (statusEffect) {
+                        await actor.toggleStatusEffect(statusId, { active: false });
                     }
-                    removedId = effect.id;
+                    // The toggle can keep an effect: one with a second status, or one
+                    // without the static id. Delete each of them, so the status goes.
+                    const remaining = effectsWithStatus(actor, statusId).map((e: any) => e.id);
+                    if (remaining.length) {
+                        await actor.deleteEmbeddedDocuments("ActiveEffect", remaining);
+                    }
                 } else if (effectId) {
-                    // Delete by effect document ID
                     const effect = actor.effects?.get(effectId);
                     if (!effect) {
                         throw new Error(`Effect with ID '${effectId}' not found on actor '${actor.name}'`);
                     }
                     await actor.deleteEmbeddedDocuments("ActiveEffect", [effectId]);
-                    removedId = effectId;
+                    removedIds = [effectId];
                 }
 
                 socketManager?.send({
@@ -239,7 +240,8 @@ Hooks.once('init', () => {
                     requestId: data.requestId,
                     data: {
                         uuid: actor.uuid,
-                        removedEffectId: removedId,
+                        removedEffectId: removedIds[0] ?? null,
+                        removedEffectIds: removedIds,
                     },
                 });
 

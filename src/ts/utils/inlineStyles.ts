@@ -1,27 +1,22 @@
 /**
- * Inline external stylesheets into an element as <style> tags
- * so that html-to-image captures them correctly.
- *
- * html-to-image fails to fetch relative CSS URLs (e.g. "fonts/fontawesome/css/all.min.css")
- * because it can't resolve them without a base URL. By inlining the computed CSS
- * directly, we bypass this issue entirely.
+ * Inlines the document stylesheets into an element as a <style> tag so
+ * html-to-image captures them. html-to-image has no base URL, thus it cannot
+ * resolve a relative CSS URL such as "fonts/fontawesome/css/all.min.css".
  */
 import { ModuleLogger } from "./logger";
 
-/**
- * Collect all stylesheets from the document and inline them into the element.
- * Returns a cleanup function that removes the inlined styles.
- */
+const INLINED_MARK = 'data-rest-api-inline';
+
+/** Returns a cleanup function that removes the inlined <style>. */
 export async function inlineDocumentStyles(element: HTMLElement): Promise<() => void> {
     const inlinedElements: HTMLStyleElement[] = [];
     const origin = window.location.origin;
 
-    // Collect CSS from all <link rel="stylesheet"> elements
     const links = document.querySelectorAll('link[rel="stylesheet"]');
     const fetchPromises = Array.from(links).map(async (link) => {
         const href = link.getAttribute('href');
         if (!href) return '';
-        // Skip Google Fonts — they're not needed for screenshots
+        // A screenshot does not need Google Fonts.
         if (href.includes('fonts.googleapis.com')) return '';
 
         try {
@@ -38,7 +33,7 @@ export async function inlineDocumentStyles(element: HTMLElement): Promise<() => 
             css = css.replace(/url\(['"]?([^'")]+)['"]?\)/g, (match, url) => {
                 if (url.startsWith('http') || url.startsWith('data:') || url.startsWith('#')) return match;
                 if (url.startsWith('/')) return `url('${origin}${url}')`;
-                // Resolve relative to the CSS file's directory
+                // Relative to the directory of the CSS file.
                 const cssDir = fullUrl.substring(0, fullUrl.lastIndexOf('/'));
                 return `url('${cssDir}/${url}')`;
             });
@@ -50,14 +45,16 @@ export async function inlineDocumentStyles(element: HTMLElement): Promise<() => 
         }
     });
 
-    // Also collect inline <style> elements from the document
-    const inlineStyles = Array.from(document.querySelectorAll('style')).map(s => s.textContent || '');
+    // Not the block of a different open sheet: each call would copy it again.
+    const inlineStyles = Array.from(document.querySelectorAll(`style:not([${INLINED_MARK}])`))
+        .map(s => s.textContent || '');
 
     const externalCSS = await Promise.all(fetchPromises);
     const allCSS = [...externalCSS, ...inlineStyles].filter(s => s.length > 0).join('\n');
 
     if (allCSS.length > 0) {
         const styleEl = document.createElement('style');
+        styleEl.setAttribute(INLINED_MARK, '');
         styleEl.textContent = allCSS;
         element.prepend(styleEl);
         inlinedElements.push(styleEl);

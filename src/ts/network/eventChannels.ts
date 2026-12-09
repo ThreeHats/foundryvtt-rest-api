@@ -1,23 +1,18 @@
 /**
- * On-demand event channel management.
- *
- * The relay sends "event-subscription-update" messages when clients subscribe
- * or unsubscribe from event channels (SSE or WS). This module registers and
- * deregisters Foundry hooks in response, so events are only forwarded to the
- * relay when at least one external subscriber is listening.
+ * On-demand event hooks. The relay sends "event-subscription-update" when a
+ * channel's external subscriber count crosses 0. A Foundry hook thus stays
+ * registered only while someone listens.
  */
 
 import { moduleId, recentRolls, MAX_ROLLS_STORED } from "../constants";
 import { FoundryRestApi } from "../types";
 import { ModuleLogger } from "../utils/logger";
-
-// --- State ---
+import { combatantHp, combatantOwnerIds, playerOwnsCombatant } from "../utils/permissions";
+import { d20Flags, rollVisibility } from "../utils/rollVisibility";
 
 const activeEventChannels = new Set<string>();
 const eventHookHandles = new Map<string, Array<{ name: string; id: number }>>();
 let chatMsgHookHandle: number | null = null; // shared by chat-events + roll-events
-
-// --- Helpers ---
 
 function getConnectedSocketManager(): any {
   const mod = game.modules.get(moduleId) as FoundryRestApi;
@@ -36,7 +31,8 @@ function serializeHookArg(arg: any): any {
   }
 }
 
-function serializeChatMessageForEvent(message: any): any {
+/** The one chat message shape, for the chat routes and the chat events. */
+export function serializeChatMessage(message: any): any {
   return {
     id: message.id,
     uuid: message.uuid,
@@ -44,7 +40,9 @@ function serializeChatMessageForEvent(message: any): any {
     speaker: message.speaker,
     timestamp: message.timestamp,
     whisper: message.whisper || [],
+    blind: message.blind === true,
     type: message.type,
+    style: message.style ?? null,
     author: message.author
       ? { id: message.author.id, name: message.author.name }
       : null,
@@ -54,8 +52,7 @@ function serializeChatMessageForEvent(message: any): any {
       message.rolls?.map((r: any) => ({
         formula: r.formula,
         total: r.total,
-        isCritical: r.isCritical || false,
-        isFumble: r.isFumble || false,
+        ...d20Flags(r),
         dice:
           r.dice?.map((d: any) => ({
             faces: d.faces,
@@ -98,9 +95,21 @@ const FORWARDED_HOOKS = [
   "combatStart", "combatTurn", "combatRound",
   "updateWorldTime", "pauseGame",
   "canvasReady",
+  // Not a core hook. This module emits it when a player answers a prompt.
+  "prompt-response",
 ];
 
-// --- Shared createChatMessage hook (used by both chat-events and roll-events) ---
+/** Replaces the entry with the same id, else adds the entry at the front. */
+export function recordRecentRoll(entry: any): void {
+  const existingIndex = recentRolls.findIndex((roll) => roll.id === entry.id);
+  if (existingIndex !== -1) {
+    recentRolls[existingIndex] = entry;
+    return;
+  }
+  recentRolls.unshift(entry);
+  if (recentRolls.length > MAX_ROLLS_STORED)
+    recentRolls.length = MAX_ROLLS_STORED;
+}
 
 function ensureChatMsgHook(): void {
   if (chatMsgHookHandle !== null) return;
@@ -118,12 +127,12 @@ function ensureChatMsgHook(): void {
         id: rollId,
         messageId: message.id,
         user: { id: message.author?.id, name: message.author?.name },
+        ...rollVisibility(message),
         speaker: message.speaker,
         flavor: message.flavor || "",
         rollTotal: message.rolls[0].total,
         formula: message.rolls[0].formula,
-        isCritical: message.rolls[0].isCritical || false,
-        isFumble: message.rolls[0].isFumble || false,
+        ...d20Flags(message.rolls[0]),
         dice: message.rolls[0].dice?.map((d: any) => ({
           faces: d.faces,
           results: d.results.map((r: any) => ({
@@ -133,16 +142,7 @@ function ensureChatMsgHook(): void {
         })),
         timestamp: Date.now(),
       };
-      const existingIndex = recentRolls.findIndex(
-        (roll) => roll.id === rollId
-      );
-      if (existingIndex !== -1) {
-        recentRolls[existingIndex] = rollData;
-      } else {
-        recentRolls.unshift(rollData);
-        if (recentRolls.length > MAX_ROLLS_STORED)
-          recentRolls.length = MAX_ROLLS_STORED;
-      }
+      recordRecentRoll(rollData);
       const sm = getConnectedSocketManager();
       if (sm) sm.send({ type: "roll-data", data: rollData });
     }
@@ -154,19 +154,13 @@ function ensureChatMsgHook(): void {
           type: "chat-event",
           data: {
             eventType: "create",
-            data: serializeChatMessageForEvent(message),
+            data: serializeChatMessage(message),
           },
         });
     }
   });
 }
 
-// --- Public API ---
-
-/**
- * Enable hooks for the given event channel. Called when the relay reports
- * that subscriber count rose from 0 to 1.
- */
 export function enableEventChannel(channel: string): void {
   if (activeEventChannels.has(channel)) return;
   activeEventChannels.add(channel);
@@ -184,7 +178,16 @@ export function enableEventChannel(channel: string): void {
         if (sm)
           sm.send({
             type: "chat-event",
-            data: { eventType: "delete", data: { id: message.id } },
+            data: {
+              eventType: "delete",
+              // The relay filters a bound subscriber on these three fields.
+              data: {
+                id: message.id,
+                whisper: message.whisper || [],
+                blind: message.blind === true,
+                author: message.author ? { id: message.author.id } : null,
+              },
+            },
           });
       });
       reg("updateChatMessage", (message: any) => {
@@ -194,7 +197,7 @@ export function enableEventChannel(channel: string): void {
             type: "chat-event",
             data: {
               eventType: "update",
-              data: serializeChatMessageForEvent(message),
+              data: serializeChatMessage(message),
             },
           });
       });
@@ -202,7 +205,7 @@ export function enableEventChannel(channel: string): void {
 
     case "roll-events":
       ensureChatMsgHook();
-      // Roll data is handled inside the shared createChatMessage hook above.
+      // Rolls are emitted from the shared createChatMessage hook.
       break;
 
     case "hooks":
@@ -219,15 +222,27 @@ export function enableEventChannel(channel: string): void {
       break;
 
     case "combat-events":
-      // Helper: combat.turns is the initiative-sorted array; combat.combatants is unsorted creation order.
+      // hidden and owners are the fields the relay filters on. With no
+      // combatantVisibility, the relay drops the event for a user-bound key.
+      const mapCombatant = (c: any) => ({
+        id: c.id,
+        name: c.name,
+        initiative: c.initiative,
+        // isDefeated also reads the dead status, as the encounters route does.
+        defeated: c.isDefeated ?? c.defeated,
+        uuid: c.uuid,
+        actorUuid: c.actor?.uuid ?? null,
+        tokenUuid: c.token?.uuid ?? null,
+        hidden: c.hidden === true,
+        owners: combatantOwnerIds(c),
+        // The GM view. A consumer that posts in public shows the HP of a player
+        // character only, so playerOwned goes with it.
+        hp: combatantHp(c, null),
+        playerOwned: playerOwnsCombatant(c),
+      });
+      // combat.turns is initiative order. combat.combatants is creation order.
       const mapTurns = (combat: any) =>
-        combat.turns?.map((c: any) => ({
-          id: c.id,
-          name: c.name,
-          initiative: c.initiative,
-          defeated: c.defeated,
-          uuid: c.uuid,
-        })) || [];
+        combat.turns?.map(mapCombatant) || [];
 
       reg("combatStart", (combat: any) => {
         const sm = getConnectedSocketManager();
@@ -236,6 +251,7 @@ export function enableEventChannel(channel: string): void {
           type: "combat-event",
           data: {
             eventType: "start",
+            combatantVisibility: true,
             encounterId: combat.id,
             round: combat.round,
             turn: combat.turn,
@@ -244,19 +260,19 @@ export function enableEventChannel(channel: string): void {
           },
         });
       });
-      // updateCombat fires for every combat document update, including within-round turn advances.
-      // combatTurn in Foundry v13 only fires at round boundaries, so we use updateCombat instead.
+      // v13 combatTurn only fires at a round boundary, so use updateCombat.
       reg("updateCombat", (combat: any, changed: any) => {
         const sm = getConnectedSocketManager();
         if (!sm) return;
-        // Skip updates that aren't turn/round advances (e.g. initiative changes, HP updates)
+        // Ignore non-turn updates (initiative, HP, ...).
         if (!("turn" in changed) && !("round" in changed)) return;
-        // Skip the "Begin Combat" transition (started: false → true) — handled by combatStart
+        // "Begin Combat" is reported by combatStart instead.
         if ("started" in changed) return;
         sm.send({
           type: "combat-event",
           data: {
             eventType: "turn",
+            combatantVisibility: true,
             encounterId: combat.id,
             round: combat.round,
             turn: combat.turn,
@@ -272,8 +288,9 @@ export function enableEventChannel(channel: string): void {
           type: "combat-event",
           data: {
             eventType: "combatant-add",
+            combatantVisibility: true,
             encounterId: combatant.combat.id,
-            combatant: { id: combatant.id, name: combatant.name, initiative: combatant.initiative, defeated: combatant.defeated, uuid: combatant.uuid },
+            combatant: mapCombatant(combatant),
           },
         });
       });
@@ -284,8 +301,9 @@ export function enableEventChannel(channel: string): void {
           type: "combat-event",
           data: {
             eventType: "combatant-remove",
+            combatantVisibility: true,
             encounterId: combatant.combat.id,
-            combatant: { id: combatant.id, name: combatant.name, initiative: combatant.initiative, defeated: combatant.defeated, uuid: combatant.uuid },
+            combatant: mapCombatant(combatant),
           },
         });
       });
@@ -294,7 +312,12 @@ export function enableEventChannel(channel: string): void {
         if (!sm) return;
         sm.send({
           type: "combat-event",
-          data: { eventType: "end", encounterId: combat.id, round: combat.round },
+          data: {
+            eventType: "end",
+            combatantVisibility: true,
+            encounterId: combat.id,
+            round: combat.round,
+          },
         });
       });
       break;
@@ -381,9 +404,16 @@ export function enableEventChannel(channel: string): void {
       reg("deleteWall", (wall: any) =>
         sendSceneEvent(wall.parent, "wall-delete", { wallId: wall.id })
       );
-      reg("activateScene", (scene: any) =>
-        sendSceneEvent(scene, "scene-activate", { name: scene.name })
-      );
+      // Foundry has no "activateScene" hook. Scene#activate sets active: true
+      // with an update. Only the relay client sends, so the event goes once.
+      reg("updateScene", (scene: any, changes: any) => {
+        if (changes?.active === true)
+          sendSceneEvent(scene, "scene-activate", { name: scene.name });
+      });
+      reg("createScene", (scene: any) => {
+        if (scene?.active === true)
+          sendSceneEvent(scene, "scene-activate", { name: scene.name });
+      });
       break;
 
     default:
@@ -396,16 +426,11 @@ export function enableEventChannel(channel: string): void {
   ModuleLogger.info(`Event channel enabled: ${channel}`);
 }
 
-/**
- * Disable hooks for the given event channel. Called when the relay reports
- * that subscriber count dropped to 0.
- */
 export function disableEventChannel(channel: string): void {
   if (!activeEventChannels.has(channel)) return;
   activeEventChannels.delete(channel);
 
-  // The shared createChatMessage hook is torn down only when BOTH
-  // chat-events and roll-events are inactive.
+  // The shared hook goes away only once both of its channels are off.
   if (channel === "chat-events" || channel === "roll-events") {
     if (
       !activeEventChannels.has("chat-events") &&

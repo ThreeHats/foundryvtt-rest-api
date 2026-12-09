@@ -1,8 +1,8 @@
 {
   "id": "foundry-rest-api",
   "title": "Foundry REST API",
-  "description": "Adds rest endpoint to get data from FoundryVTT",
-  "version": "3.4.1",
+  "description": "Connect your Foundry world to external applications through a REST API.",
+  "version": "0.0.0-dev",
   "authors": [
     {
       "name": "ThreeHats",

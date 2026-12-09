@@ -1,7 +1,20 @@
 import { Router } from "./baseRouter";
 import { ModuleLogger } from "../../utils/logger";
-import { resolveRequestUser, serializeWithPermission, assertWritePermission } from "../../utils/permissions";
+import { resolveRequestUser, serializeWithPermission, assertWritePermission, hasPermission, lacksScope } from "../../utils/permissions";
 import { getFoundryVersionMajor, getSystemVersion } from "../../utils/version";
+
+/** The dice and the critical flags of a d20 roll, for a caller that draws its own card. */
+function rollDetail(roll: any): Record<string, any> {
+    if (!roll) return {};
+    return {
+        isCritical: roll.isCritical ?? false,
+        isFumble: roll.isFumble ?? false,
+        dice: roll.dice?.map((d: any) => ({
+            faces: d.faces,
+            results: d.results?.map((r: any) => ({ result: r.result, active: r.active !== false })) ?? [],
+        })) ?? [],
+    };
+}
 
 export const router = new Router("dnd5eRouter");
 
@@ -9,11 +22,260 @@ function getDnd5eMajor(): number {
     return parseInt((getSystemVersion() || "0").split(".")[0], 10) || 0;
 }
 
+/** True when the dnd5e version is `major.minor` or later. */
+function dnd5eAtLeast(major: number, minor: number): boolean {
+    const [a, b] = (getSystemVersion() || "0").split(".").map((n: string) => parseInt(n, 10) || 0);
+    return a > major || (a === major && (b ?? 0) >= minor);
+}
+
+/** The actor of an Actor uuid, or of a Token uuid. */
+async function actorFromUuid(actorUuid: string): Promise<any> {
+    const doc: any = await fromUuid(actorUuid);
+    const actor = doc?.documentName === "Token" ? doc.actor : doc;
+    if (actor?.documentName !== "Actor") throw new Error(`Actor not found with UUID: ${actorUuid}`);
+    return actor;
+}
+
+/** CONFIG.statusEffects as a list: a build can give an object with id keys. */
+function statusEffectList(): any[] {
+    const effects: any = (CONFIG as any).statusEffects;
+    return Array.isArray(effects) ? effects : Object.values(effects ?? {});
+}
+
+/** The open requests that collect the ui.notifications warnings. One wrapper serves them all. */
+const warningSinks = new Set<string[]>();
+let restoreNotifications: (() => void) | null = null;
+
+/**
+ * Copies each warning and error notification into `sink` until the returned function runs.
+ * A wrapper for each request would restore the wrapper of a different request, which then stays.
+ */
+function captureWarnings(sink: string[]): () => void {
+    const notif = (ui as any).notifications;
+    if (notif && warningSinks.size === 0) {
+        const warn = notif.warn;
+        const error = notif.error;
+        notif.warn = (msg: string, opts?: any) => { for (const s of warningSinks) s.push(msg); return warn?.call(notif, msg, opts); };
+        notif.error = (msg: string, opts?: any) => { for (const s of warningSinks) s.push(msg); return error?.call(notif, msg, opts); };
+        restoreNotifications = () => { notif.warn = warn; notif.error = error; };
+    }
+    warningSinks.add(sink);
+    return () => {
+        warningSinks.delete(sink);
+        if (warningSinks.size === 0) {
+            restoreNotifications?.();
+            restoreNotifications = null;
+        }
+    };
+}
+
+/** dnd5e gives no roll when a pre-roll hook cancels it. A reply with no total reads as a success. */
+function assertRolled(roll: any, actor: any, what: string): void {
+    if (typeof roll?.total !== "number") throw new Error(`${actor.name} made no ${what} roll`);
+}
+
+type D20Kind = "skill" | "check" | "save" | "death";
+
+/** The Actor5e method of each d20 test: `modern` from dnd5e 4.1, `legacy` before. */
+const D20_METHODS: Record<D20Kind, { modern: string; legacy: string; key: string | null }> = {
+    skill: { modern: "rollSkill", legacy: "rollSkill", key: "skill" },
+    check: { modern: "rollAbilityCheck", legacy: "rollAbilityTest", key: "ability" },
+    save: { modern: "rollSavingThrow", legacy: "rollAbilitySave", key: "ability" },
+    death: { modern: "rollDeathSave", legacy: "rollDeathSave", key: null },
+};
+
+interface D20Options {
+    advantage?: any;
+    disadvantage?: any;
+    bonus?: any;
+    createChatMessage: boolean;
+}
+
+/**
+ * Rolls one d20 test of the actor with no dialog. The dnd5e version selects the
+ * call form: dnd5e 4.1 changed it, and dnd5e 4 runs on Foundry v12 and v13.
+ */
+async function rollActorD20(actor: any, kind: D20Kind, id: string | null, opts: D20Options): Promise<any> {
+    const method = D20_METHODS[kind];
+    const { advantage, disadvantage, bonus, createChatMessage } = opts;
+
+    if (dnd5eAtLeast(4, 1)) {
+        const isV4 = getDnd5eMajor() === 4;
+        const config: any = method.key ? { [method.key]: id } : {};
+        // Without this, rollDeathSave of dnd5e 4 reads the old call form and returns one roll.
+        if (isV4 && kind === "death") config.legacy = false;
+        if (advantage) config.advantage = true;
+        if (disadvantage) config.disadvantage = true;
+
+        const first: any = {};
+        if (bonus) first.parts = [bonus];
+        // dnd5e 4.1 reads the mode from the options of the first roll only.
+        if (isV4 && (advantage || disadvantage)) {
+            first.options = {};
+            if (advantage) first.options.advantage = true;
+            if (disadvantage) first.options.disadvantage = true;
+        }
+        if (Object.keys(first).length > 0) config.rolls = [first];
+
+        const rolls = await actor[method.modern](config, { configure: false }, { create: createChatMessage });
+        return Array.isArray(rolls) ? rolls[0] : rolls;
+    }
+
+    // dnd5e 3.0 to 4.0: (id, options), and one roll comes back.
+    const options: any = { fastForward: true };
+    if (advantage) options.advantage = true;
+    if (disadvantage) options.disadvantage = true;
+    if (bonus) options.parts = [bonus];
+    options.chatMessage = createChatMessage;
+    return method.key ? actor[method.legacy](id, options) : actor[method.legacy](options);
+}
+
+/** MeasuredTemplate fields a placeTemplate request can set. */
+const TEMPLATE_FIELDS = ["x", "y", "direction", "angle", "distance", "width", "elevation"] as const;
+
+/** The shape dnd5e draws for this ability, or null when it defines no area. */
+function templateShapeOf(ability: any, activity: any): string | null {
+    const target = activity ? activity.target?.template : ability?.system?.target;
+    const type = target?.type;
+    if (!type) return null;
+    return (CONFIG as any).DND5E?.areaTargetTypes?.[type]?.template ?? null;
+}
+
+/**
+ * The readable label for a trait key such as "common" or "lgt". dnd5e resolves it
+ * from its own config. A key dnd5e does not know comes back unchanged, and so does
+ * every key when the system gives no resolver.
+ */
+function traitLabel(key: string, trait: string): string {
+    const keyLabel = (globalThis as any).dnd5e?.documents?.Trait?.keyLabel;
+    if (typeof keyLabel !== "function") return key;
+    try {
+        // A base-item key resolves through a compendium index, which can give a
+        // promise instead of a string. Keep the key in that case.
+        const label = keyLabel(key, { trait });
+        return typeof label === "string" && label ? label : key;
+    } catch {
+        return key;
+    }
+}
+
+/**
+ * Reads one dnd5e trait as plain labels. A prepared actor holds `value` as a Set,
+ * which JSON.stringify writes as {}, thus it becomes an array first. The `custom`
+ * free text holds homebrew entries between semicolons, so they join the same list.
+ */
+function traitLabels(entry: any, trait: string): string[] {
+    const value = entry?.value;
+    const keys: string[] = value instanceof Set ? [...value] : Array.isArray(value) ? value : [];
+    const labels = keys.map((key: string) => traitLabel(key, trait));
+    for (const part of String(entry?.custom ?? "").split(";")) {
+        const text = part.trim();
+        if (text) labels.push(text);
+    }
+    return labels;
+}
+
+/** The length units dnd5e measures senses in when the actor sets none. */
+function defaultSenseUnits(): string {
+    try {
+        return (globalThis as any).dnd5e?.utils?.defaultUnits?.("length") ?? "ft";
+    } catch {
+        return "ft";
+    }
+}
+
+/**
+ * Checks a placeTemplate request before the use, so a bad one consumes nothing.
+ * Returns the step that writes the documents.
+ */
+function prepareTemplatePlacement(
+    data: any,
+    ability: any,
+    activity: any,
+    usesActivities: boolean,
+    user: any
+): () => Promise<any[]> {
+    // The relay applies the same gate, but a batch or WS path can reach the module
+    // another way. It runs before the use, thus a refusal consumes nothing.
+    if (lacksScope(data._scopes, "canvas:write")) {
+        throw new Error(
+            "Cannot place a measured template: placeTemplate needs the canvas:write scope in addition to dnd5e:write"
+        );
+    }
+
+    const input = data.placeTemplate;
+    if (typeof input !== "object" || Array.isArray(input)) {
+        throw new Error("placeTemplate must be an object that contains x and y");
+    }
+
+    const overrides: Record<string, any> = {};
+    for (const field of TEMPLATE_FIELDS) {
+        const value = input[field];
+        if (value === undefined || value === null) continue;
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+            throw new Error(`placeTemplate.${field} must be a number`);
+        }
+        overrides[field] = value;
+    }
+    if (overrides.x === undefined || overrides.y === undefined) {
+        throw new Error("placeTemplate must contain numeric x and y scene coordinates");
+    }
+    if (input.hidden !== undefined) overrides.hidden = !!input.hidden;
+
+    // dnd5e builds the template on the scene that the GM client shows.
+    const scene: any = game.scenes?.active;
+    if (!scene) throw new Error("Cannot place a measured template: there is no active scene");
+    if ((canvas as any)?.scene?.id !== scene.id) {
+        throw new Error("Cannot place a measured template: the GM client does not show the active scene");
+    }
+    if (user) assertWritePermission(scene, user, "place a measured template on");
+
+    if (usesActivities && !activity) {
+        throw new Error(`Cannot place a measured template: '${ability.name}' has no activity`);
+    }
+    if (!templateShapeOf(ability, activity)) {
+        throw new Error(`Cannot place a measured template: '${ability.name}' defines no template area`);
+    }
+
+    const templateClass = (globalThis as any).dnd5e?.canvas?.AbilityTemplate;
+    const factory = usesActivities ? templateClass?.fromActivity : templateClass?.fromItem;
+    if (typeof factory !== "function") {
+        throw new Error(
+            `Cannot place a measured template: dnd5e ${getSystemVersion()} gives no template factory`
+        );
+    }
+
+    return async () => {
+        // fromActivity applies its own shape rules after the merge, so the given
+        // fields go on again afterwards.
+        const built = factory.call(templateClass, usesActivities ? activity : ability, { ...overrides });
+        const list = (Array.isArray(built) ? built : [built]).filter(Boolean);
+        if (list.length === 0) {
+            throw new Error(`The use completed, but dnd5e built no measured template for '${ability.name}'`);
+        }
+
+        const dataArray = list.map((t: any) => {
+            const templateData = { ...(t.document?.toObject?.() ?? t.document ?? t), ...overrides };
+            delete templateData._id;
+            return templateData;
+        });
+        const created = await scene.createEmbeddedDocuments("MeasuredTemplate", dataArray);
+        return (created ?? []).map((doc: any) => ({
+            uuid: doc.uuid,
+            id: doc.id,
+            t: doc.t,
+            x: doc.x,
+            y: doc.y,
+            direction: doc.direction,
+            distance: doc.distance,
+        }));
+    };
+}
+
 Hooks.once('init', () => {
     const isDnd5e = game.system.id === "dnd5e";
 
     if (isDnd5e) {
-        // Get an actor's resources, spells, items, and features
         router.addRoute({
             actionType: "get-actor-details",
             handler: async (data, context) => {
@@ -30,14 +292,21 @@ Hooks.once('init', () => {
                         throw new Error("details array is required and cannot be empty");
                     }
 
-                    const actor: any = await fromUuid(actorUuid);
-                    if (!actor) throw new Error(`Actor not found with UUID: ${actorUuid}`);
+                    const actor: any = await actorFromUuid(actorUuid);
 
-                    // If userId provided, use permission-aware serialization
                     if (user) {
                         const serialized = serializeWithPermission(actor, user);
-                        if (!serialized) {
-                            throw new Error(`User '${user.name}' does not have permission to view actor '${actor.name}'`);
+                        // No access reads as no actor, so the error does not give the name.
+                        if (!serialized) throw new Error(`Actor not found with UUID: ${actorUuid}`);
+                        // LIMITED stops here: the raw-data payload built below is
+                        // OBSERVER-and-up only.
+                        if (!hasPermission(actor, user, "OBSERVER")) {
+                            socketManager?.send({
+                                type: "get-actor-details-result",
+                                requestId: data.requestId,
+                                data: { uuid: actorUuid, limited: true, ...serialized },
+                            });
+                            return;
                         }
                     }
 
@@ -57,7 +326,7 @@ Hooks.once('init', () => {
                                 results.spellSlots[key] = { value: spellData[key].value ?? 0, max: spellData[key].max ?? 0 };
                             }
                         }
-                        // Warlock Pact Magic is stored separately under spells.pact, not spell1..9.
+                        // dnd5e keeps Warlock Pact Magic under spells.pact, not under spell1..9.
                         if (spellData.pact?.max > 0) {
                             results.spellSlots.pact = {
                                 value: spellData.pact.value ?? 0,
@@ -78,6 +347,21 @@ Hooks.once('init', () => {
                     if (details.includes("stats")) {
                         const classItems = actor.items.filter((i: any) => i.type === 'class');
                         const level = classItems.reduce((sum: number, i: any) => sum + (i.system.levels ?? 0), 0);
+                        const traits = (actor.system as any).traits ?? {};
+                        const senses = (actor.system.attributes as any)?.senses ?? {};
+                        // dnd5e 3.0 moved tool proficiencies from traits.toolProf to
+                        // system.tools, which is keyed by tool instead of holding a value list.
+                        const toolKeys = Object.keys((actor.system as any).tools ?? {});
+                        // The spell DC is derived: attributes.spell.dc on dnd5e 4+, spelldc on
+                        // 3. The last sum runs only when no version gives a derived value.
+                        const spellcastingAbility = (actor.system.attributes as any)?.spellcasting || '';
+                        const castingAbility = spellcastingAbility
+                            ? (actor.system.abilities as any)?.[spellcastingAbility]
+                            : null;
+                        const spellDc = (actor.system.attributes as any)?.spell?.dc
+                            ?? (actor.system.attributes as any)?.spelldc
+                            ?? castingAbility?.dc
+                            ?? (8 + (actor.system.attributes.prof ?? 2) + (castingAbility?.mod ?? 0));
                         results.stats = {
                             name: actor.name,
                             img: actor.img,
@@ -93,7 +377,10 @@ Hooks.once('init', () => {
                             speed: actor.system.attributes.movement.walk ?? 0,
                             exhaustion: actor.system.attributes.exhaustion ?? 0,
                             inspiration: actor.system.attributes.inspiration ?? false,
-                            initBonus: (actor.system.attributes.init as any)?.total ?? (actor.system.abilities as any)?.dex?.mod ?? 0,
+                            // The initiative ability is world-configurable. Do not assume dex.
+                            initBonus: (actor.system.attributes.init as any)?.total
+                                ?? (actor.system.abilities as any)?.[(CONFIG as any).DND5E?.defaultAbilities?.initiative ?? "dex"]?.mod
+                                ?? 0,
                             deathSaves: {
                                 success: (actor.system.attributes.death as any)?.success ?? 0,
                                 failure: (actor.system.attributes.death as any)?.failure ?? 0,
@@ -103,6 +390,28 @@ Hooks.once('init', () => {
                                 max: (actor.system.attributes.encumbrance as any)?.max ?? 0,
                             },
                             currency: (actor.system as any).currency ?? {},
+                            // A non-caster names no ability, so it reports no DC either.
+                            // dnd5e still derives 8 + prof for one, which reads as a real DC.
+                            ...(spellcastingAbility ? { spellcastingAbility, spellDc } : {}),
+                            senses: {
+                                darkvision: senses.darkvision ?? 0,
+                                blindsight: senses.blindsight ?? 0,
+                                tremorsense: senses.tremorsense ?? 0,
+                                truesight: senses.truesight ?? 0,
+                                // A character keeps null units until its race sets them.
+                                units: senses.units ?? defaultSenseUnits(),
+                                special: senses.special ?? '',
+                            },
+                            languages: traitLabels(traits.languages, 'languages'),
+                            damageResistances: traitLabels(traits.dr, 'dr'),
+                            damageImmunities: traitLabels(traits.di, 'di'),
+                            damageVulnerabilities: traitLabels(traits.dv, 'dv'),
+                            conditionImmunities: traitLabels(traits.ci, 'ci'),
+                            armorProficiencies: traitLabels(traits.armorProf, 'armor'),
+                            weaponProficiencies: traitLabels(traits.weaponProf, 'weapon'),
+                            toolProficiencies: toolKeys.length > 0
+                                ? toolKeys.map((key: string) => traitLabel(key, 'tool'))
+                                : traitLabels(traits.toolProf, 'tool'),
                         };
                     }
 
@@ -110,7 +419,7 @@ Hooks.once('init', () => {
                         results.abilities = {};
                         for (const key of ['str', 'dex', 'con', 'int', 'wis', 'cha']) {
                             const ab = actor.system.abilities[key];
-                            // dnd5e v3: ab.save is a number; v4+: ab.save is { value, ... }
+                            // dnd5e v3: ab.save is a number. dnd5e v4 and later: ab.save is { value, ... }
                             const saveVal = typeof ab.save === 'object' ? (ab.save as any)?.value ?? 0 : (ab.save ?? 0);
                             results.abilities[key] = {
                                 value: ab.value,
@@ -169,7 +478,7 @@ Hooks.once('init', () => {
                     if (details.includes("conditions")) {
                         const statusIds: string[] = actor.statuses ? [...actor.statuses] : [];
                         results.conditions = statusIds.map((id: string) => {
-                            const statusConfig = (CONFIG as any).statusEffects?.find((s: any) => s.id === id);
+                            const statusConfig = statusEffectList().find((s: any) => s.id === id);
                             return { id, name: statusConfig?.name ?? id };
                         });
                         const concEffect = actor.effects.find((e: any) =>
@@ -197,7 +506,6 @@ Hooks.once('init', () => {
             }
         });
 
-        // Add or remove charges from an item
         router.addRoute({
             actionType: "modify-item-charges",
             handler: async (data, context) => {
@@ -213,8 +521,7 @@ Hooks.once('init', () => {
                     if (!itemUuid && !itemName) throw new Error("itemUuid or itemName is required");
                     if (typeof amount !== 'number') throw new Error("amount must be a number");
 
-                    const actor: any = await fromUuid(actorUuid);
-                    if (!actor) throw new Error(`Actor not found with UUID: ${actorUuid}`);
+                    const actor: any = await actorFromUuid(actorUuid);
 
                     if (user) {
                         assertWritePermission(actor, user, "modify item charges on");
@@ -234,23 +541,16 @@ Hooks.once('init', () => {
                     const currentValue = uses.value ?? uses.max ?? 0;
                     const maxUses = uses.max || 0;
 
-                    // When amount is negative (using a charge), spent increases and value decreases.
+                    // A negative amount spends a charge: spent up, value down.
                     const newSpent = Math.max(0, Math.min(maxUses, currentSpent - amount));
                     const newValue = Math.max(0, Math.min(maxUses, currentValue + amount));
 
-                    // Create a full update payload to avoid silent failures with partial data
-                    const updatePayload = {
-                        system: {
-                            ...item.system,
-                            uses: {
-                                ...item.system.uses,
-                                spent: newSpent,
-                                value: newValue
-                            }
-                        }
-                    };
-
-                    await item.update(updatePayload);
+                    // Dotted paths only. Spreading item.system would write derived data
+                    // back, e.g. freezing a formula-based uses.max into a number.
+                    await item.update({
+                        "system.uses.spent": newSpent,
+                        "system.uses.value": newValue,
+                    });
 
                     socketManager?.send({
                         type: "modify-item-charges-result",
@@ -273,7 +573,22 @@ Hooks.once('init', () => {
             }
         });
 
-        // Use an item, spell, or feature for an actor
+        /**
+         * dnd5e awaits AbilityTemplate#drawPreview(), which resolves only on a canvas
+         * click, so a templated item (Fireball) would hang until the request timed out.
+         * placeTemplate creates the document directly instead, after the use completes.
+         * `create: false` also stops a summon, thus switch off only the template.
+         * dnd5e writes to `create`, thus each use gets a new object.
+         */
+        const noTemplate = () => ({ create: { measuredTemplate: false } });
+
+        /** Clears its timer, so a fast path leaves nothing armed. */
+        const raceTimeout = (p: Promise<void>, ms: number): Promise<void> => {
+            let timer: any;
+            return Promise.race([p, new Promise<void>(r => { timer = setTimeout(r, ms); })])
+                .finally(() => clearTimeout(timer));
+        };
+
         const useAbilityHandler = async (data: any, context: any, abilityType: string | null, actionType: string) => {
             const socketManager = context?.socketManager;
             ModuleLogger.info(`Received ${actionType} request:`, data);
@@ -282,12 +597,11 @@ Hooks.once('init', () => {
                 const { user, shouldReturn } = resolveRequestUser(data, socketManager, `${actionType}-result`);
                 if (shouldReturn) return;
 
-                const { actorUuid, abilityUuid, abilityName, targetUuid, targetName } = data;
+                const { actorUuid, abilityUuid, abilityName, targetUuid, targetName, advantage, disadvantage, bonus } = data;
                 if (!actorUuid) throw new Error("actorUuid is required");
                 if (!abilityUuid && !abilityName) throw new Error("abilityUuid or abilityName is required");
 
-                const actor: any = await fromUuid(actorUuid);
-                if (!actor) throw new Error(`Actor not found with UUID: ${actorUuid}`);
+                const actor: any = await actorFromUuid(actorUuid);
 
                 if (user) {
                     assertWritePermission(actor, user, `use abilities on`);
@@ -296,13 +610,14 @@ Hooks.once('init', () => {
                 let ability: any = null;
                 if (abilityUuid) {
                     ability = await fromUuid(abilityUuid);
+                    if (ability?.parent?.uuid !== actor.uuid) ability = null;
                 } else if (abilityName) {
                     const allAbilities = actor.items;
                     ability = allAbilities.find((i: any) => {
                         const nameMatch = i.name.toLowerCase() === abilityName.toLowerCase();
                         if (!nameMatch) return false;
 
-                        if (!abilityType) return true; // For /use-ability, no type filter
+                        if (!abilityType) return true;
 
                         if (abilityType === 'item') {
                             return i.type !== 'feat' && i.type !== 'spell'
@@ -310,17 +625,15 @@ Hooks.once('init', () => {
                         }
 
                         if (abilityType === 'feat') {
-                            // Match all feature-like types (feat, class, subclass, background)
                             return ['feat', 'class', 'subclass', 'background'].includes(i.type);
                         }
 
-                        return i.type === abilityType; // For /use-spell
+                        return i.type === abilityType;
                     });
                 }
 
                 if (!ability) throw new Error(`Ability not found on actor ${actor.name}`);
 
-                // Resolve target by UUID or by name on the active scene
                 let targetToken: any = null;
                 if (targetUuid) {
                     const targetDoc: any = await fromUuid(targetUuid);
@@ -346,15 +659,46 @@ Hooks.once('init', () => {
                     if (tokenObj) tokenObj.setTarget(true, { releaseOthers: true });
                 }
 
-                const isV13Use = getFoundryVersionMajor() >= 13;
-                let capturedAttackRoll: any = null;
+                // The Activities API arrived in dnd5e 4.0, which also ships on Foundry v12
+                // (dnd5e 4.3.8, where midi-qol 12.x loads). Gate on the dnd5e version.
+                const usesActivities = getDnd5eMajor() >= 4;
+                const activities = usesActivities ? (ability.system as any)?.activities : null;
+                const primaryActivity = activities?.size > 0 ? [...activities.values()][0] : null;
+
+                const placeTemplate = data.placeTemplate
+                    ? prepareTemplatePlacement(data, ability, primaryActivity, usesActivities, user)
+                    : null;
+
+                let capturedD20Roll: any = null;
                 let capturedDamageRolls: any[] = [];
 
-                if (isV13Use) {
-                    const activities = (ability.system as any)?.activities;
-                    const activity = activities?.size > 0 ? [...activities.values()][0] : null;
+                if (usesActivities) {
+                    const activity = primaryActivity;
                     const hasAttackRoll = activity && typeof activity.rollAttack === 'function';
+                    // A check activity's use() never rolls the caster's d20 (dnd5e rolls it
+                    // off the Actor only from the card's button), so roll it explicitly below.
+                    const hasCheck = !hasAttackRoll && activity?.type === 'check'
+                        && typeof actor.rollAbilityCheck === 'function';
                     const midiActive = !!(game as any).modules?.get?.('midi-qol')?.active;
+
+                    // preRollD20TestV2 fires for every d20 of the used ability. Gate on config.subject
+                    // (activity for an attack, actor for a check) or a concurrent use-* bonus appends twice.
+                    const rollSubject = hasAttackRoll ? activity : actor;
+                    const injectD20 = (config: any, dialog: any) => {
+                        if (config.subject !== rollSubject) return;
+                        dialog.configure = false;
+                        if (advantage) config.advantage = true;
+                        if (disadvantage) config.disadvantage = true;
+                        if (bonus) for (const rc of config.rolls ?? []) rc.parts = [...(rc.parts ?? []), bonus];
+                    };
+
+                    // dnd5e 5.0 on Foundry v14 stringifies messageData.rolls in place: rollAttack throws, a
+                    // check returns a string. postD20TestRollConfiguration still fires with live instances.
+                    // dnd5e 5.1 and later give the message a copy of the rolls.
+                    let stashedRoll: any = null;
+                    const stashD20 = (rolls: any[], cfg: any) => {
+                        if (cfg?.subject === rollSubject) stashedRoll = rolls?.[0] ?? null;
+                    };
 
                     if (hasAttackRoll) {
                         let resolveAttack!: () => void;
@@ -362,106 +706,145 @@ Hooks.once('init', () => {
                         const attackFired = new Promise<void>(r => { resolveAttack = r; });
                         const damageFired = new Promise<void>(r => { resolveDamage = r; });
 
-                        const attackHookId = Hooks.once('dnd5e.rollAttackV2', (rolls: any[]) => {
+                        // Each open use-* request and each manual roll of the GM fires these hooks.
+                        // midi-qol rolls on a clone of the item, thus the same uuid counts too.
+                        const isOwnRoll = (info: any) => info?.subject === activity
+                            || (!!activity.uuid && info?.subject?.uuid === activity.uuid);
+                        let attackSeen = false;
+                        let damageSeen = false;
+
+                        const attackHookId = Hooks.on('dnd5e.rollAttackV2', (rolls: any[], info: any) => {
+                            if (attackSeen || !isOwnRoll(info)) return;
+                            attackSeen = true;
                             ModuleLogger.info(`[attack] dnd5e.rollAttackV2 fired, rolls:`, rolls?.length, rolls?.[0]?.total);
-                            if (rolls.length > 0) capturedAttackRoll = rolls[0];
+                            if (rolls.length > 0) capturedD20Roll = rolls[0];
                             resolveAttack();
                         });
-                        const damageHookId = Hooks.once('dnd5e.rollDamageV2', (rolls: any[]) => {
+                        const damageHookId = Hooks.on('dnd5e.rollDamageV2', (rolls: any[], info: any) => {
+                            if (damageSeen || !isOwnRoll(info)) return;
+                            damageSeen = true;
                             ModuleLogger.info(`[attack] dnd5e.rollDamageV2 fired, rolls:`, rolls?.length, rolls);
                             capturedDamageRolls = rolls ?? [];
                             resolveDamage();
                         });
+                        const d20HookId = Hooks.on('dnd5e.preRollD20TestV2', injectD20);
+                        const stashHookId = Hooks.on('dnd5e.postD20TestRollConfiguration', stashD20);
 
                         try {
                             if (midiActive) {
-                                // Intercept Foundry notifications during use() so we can surface
-                                // midi-qol's pre-roll failure reasons (range, no ammo, etc.) to Discord.
+                                // midi-qol reports pre-roll failures (range, no ammo) only as
+                                // notifications. Capture them to report the reason.
                                 const capturedWarnings: string[] = [];
-                                const notif = (ui as any).notifications;
-                                const origWarn  = notif?.warn?.bind(notif);
-                                const origError = notif?.error?.bind(notif);
-                                if (notif) {
-                                    notif.warn  = (msg: string, opts?: any) => { capturedWarnings.push(msg); return origWarn?.(msg, opts); };
-                                    notif.error = (msg: string, opts?: any) => { capturedWarnings.push(msg); return origError?.(msg, opts); };
-                                }
+                                const stopCapture = captureWarnings(capturedWarnings);
 
                                 let useResult: any;
                                 try {
-                                    // midi-qol manages attack/damage through its own async state machine.
-                                    // autoRollDamage:"always" bypasses the miss-check gate so damage
-                                    // rolls unconditionally regardless of hit/miss or target state.
-                                    useResult = await activity.use(
-                                        { midiOptions: { fastForwardAttack: true, fastForwardDamage: true, autoRollDamage: "always" } },
-                                        { configure: false },
-                                        {}
-                                    );
+                                    // autoRollDamage:"always" bypasses midi-qol's miss-check gate,
+                                    // so damage rolls whatever the hit/miss or target state.
+                                    const midiOptions: any = { fastForwardAttack: true, fastForwardDamage: true, autoRollDamage: "always" };
+                                    if (advantage) midiOptions.advantage = true;
+                                    if (disadvantage) midiOptions.disadvantage = true;
+                                    useResult = await activity.use({ ...noTemplate(), midiOptions }, { configure: false }, {});
                                 } finally {
-                                    if (notif) {
-                                        if (origWarn)  notif.warn  = origWarn;
-                                        if (origError) notif.error = origError;
-                                    }
+                                    stopCapture();
                                 }
 
                                 if (!useResult) {
-                                    // midi-qol returns false when a pre-roll check fails
-                                    // (range too far, no spell slots, etc.)
+                                    // midi-qol returns false when a pre-roll check fails.
                                     throw new Error(capturedWarnings[0] ?? "Action could not be performed");
                                 }
 
                                 ModuleLogger.info(`[attack] midi-qol use() returned, waiting for attackFired...`);
-                                await Promise.race([attackFired, new Promise<void>(r => setTimeout(r, 8000))]);
-                                ModuleLogger.info(`[attack] attackFired resolved, capturedAttackRoll:`, capturedAttackRoll?.total);
+                                await raceTimeout(attackFired, 8000);
+                                ModuleLogger.info(`[attack] attackFired resolved, capturedD20Roll:`, capturedD20Roll?.total);
 
-                                if (!capturedAttackRoll) {
+                                if (!capturedD20Roll) {
                                     throw new Error(capturedWarnings[0] ?? "Attack roll did not complete");
                                 }
 
                                 ModuleLogger.info(`[attack] waiting for damageFired...`);
-                                await Promise.race([damageFired, new Promise<void>(r => setTimeout(r, 6000))]);
+                                await raceTimeout(damageFired, 6000);
                                 ModuleLogger.info(`[attack] damageFired resolved, capturedDamageRolls:`, capturedDamageRolls.length);
                             } else {
-                                // Without midi-qol: post the item card then call rollAttack directly.
-                                // subsequentActions:false prevents dnd5e from also calling rollAttack
-                                // inside _triggerSubsequentActions (would double-roll).
-                                // dnd5e.rollAttackV2 fires synchronously inside rollAttack so
-                                // capturedAttackRoll is set before the await resolves.
-                                const useResult = await activity.use({ subsequentActions: false }, { configure: false }, {});
+                                // subsequentActions:false stops _triggerSubsequentActions from
+                                // calling rollAttack too, which would double-roll.
+                                const useResult = await activity.use({ ...noTemplate(), subsequentActions: false }, { configure: false }, {});
                                 if (!useResult) throw new Error("Action could not be performed");
-                                await activity.rollAttack({}, { configure: false }, {});
+
+                                // dnd5e 5.0 on v14: rollAttack throws on post-message bookkeeping (see stashD20)
+                                // after the roll and card are done. Treat that late failure as success.
+                                try {
+                                    await activity.rollAttack({}, { configure: false }, {});
+                                } catch (err) {
+                                    if (!(getFoundryVersionMajor() >= 14 && stashedRoll?._evaluated)) throw err;
+                                    ModuleLogger.warn(`[attack] rollAttack threw an error after the roll completed (Foundry v14 rolls-array mutation). Falling back to the stashed roll`, err);
+                                }
+                                if (!capturedD20Roll && stashedRoll?._evaluated) capturedD20Roll = stashedRoll;
                             }
                         } finally {
                             Hooks.off('dnd5e.rollAttackV2', attackHookId);
                             Hooks.off('dnd5e.rollDamageV2', damageHookId);
+                            Hooks.off('dnd5e.preRollD20TestV2', d20HookId);
+                            Hooks.off('dnd5e.postD20TestRollConfiguration', stashHookId);
+                        }
+                    } else if (hasCheck) {
+                        // use() only posts the card and its roll button, so roll the check d20 here.
+                        // No rollCheckV2 hook, but dnd5e evaluates inside the promise: capture directly.
+                        const check = (activity as any).check ?? {};
+                        const associatedKey = (Array.from(check.associated ?? []) as string[])[0];
+                        const message = { data: { speaker: (ChatMessage as any).getSpeaker({ actor }) } };
+                        const d20HookId = Hooks.on('dnd5e.preRollD20TestV2', injectD20);
+                        const stashHookId = Hooks.on('dnd5e.postD20TestRollConfiguration', stashD20);
+                        try {
+                            const useResult = await activity.use(noTemplate(), { configure: false }, {});
+                            if (!useResult) throw new Error("Action could not be performed");
+                            let rolls: any;
+                            if (associatedKey && (CONFIG as any).DND5E?.skills?.[associatedKey]) {
+                                rolls = await actor.rollSkill({ skill: associatedKey, ability: check.ability }, { configure: false }, message);
+                            } else if (associatedKey && (CONFIG as any).DND5E?.tools?.[associatedKey]) {
+                                rolls = await actor.rollToolCheck({ tool: associatedKey, ability: check.ability }, { configure: false }, message);
+                            } else {
+                                rolls = await actor.rollAbilityCheck({ ability: check.ability }, { configure: false }, message);
+                            }
+                            // dnd5e 5.0 on v14 already serialized the returned entries. Prefer the stash.
+                            const first = rolls?.length ? rolls[0] : null;
+                            capturedD20Roll = (first && typeof first === 'object') ? first
+                                : (stashedRoll?._evaluated ? stashedRoll : null);
+                        } finally {
+                            Hooks.off('dnd5e.preRollD20TestV2', d20HookId);
+                            Hooks.off('dnd5e.postD20TestRollConfiguration', stashHookId);
                         }
                     } else {
-                        // Feature/spell/item — no attack roll, just use() with dialog suppressed.
-                        // dnd5e.preRollAttack fires synchronously inside buildConfigure() before
-                        // it checks dialog.configure, so we suppress it via hook.
-                        const hookId = Hooks.once('dnd5e.preRollAttack', (_rc: any, dc: any) => {
-                            dc.configure = false;
-                        });
-                        try {
-                            await (activity ?? ability).use({}, { configure: false }, {});
-                        } finally {
-                            Hooks.off('dnd5e.preRollAttack', hookId);
-                        }
+                        // Utility or no activity: no caster d20, so advantage/bonus have
+                        // nothing to apply to.
+                        await (activity ?? ability).use(noTemplate(), { configure: false }, {});
                     }
                 } else {
-                    await ability.use({}, { configure: false, configureDialog: false });
+                    // dnd5e 3.x: configure the attack through the v3 preRollAttack hook. A
+                    // non-attack check gets no advantage: 3.x items name no caster check.
+                    let attackHookId: number | null = null;
+                    if (advantage || disadvantage || bonus) {
+                        attackHookId = Hooks.on('dnd5e.preRollAttack', (_item: any, rollConfig: any) => {
+                            rollConfig.fastForward = true;
+                            if (advantage) rollConfig.advantage = true;
+                            if (disadvantage) rollConfig.disadvantage = true;
+                            if (bonus) rollConfig.parts = [...(rollConfig.parts ?? []), bonus];
+                        });
+                    }
+                    try {
+                        // dnd5e 3.x uses the flat createMeasuredTemplate key.
+                        await ability.use({ createMeasuredTemplate: false }, { configure: false, configureDialog: false });
+                    } finally {
+                        if (attackHookId !== null) Hooks.off('dnd5e.preRollAttack', attackHookId);
+                    }
                 }
 
-                const serializeDice = (roll: any) => roll?.dice?.map((d: any) => ({
-                    faces: d.faces,
-                    results: d.results?.map((r: any) => ({ result: r.result, active: r.active !== false })),
-                })) ?? [];
+                const placedTemplates = placeTemplate ? await placeTemplate() : null;
 
-                const rollPayload = capturedAttackRoll ? {
-                    total: capturedAttackRoll.total,
-                    formula: capturedAttackRoll.formula,
-                    isCritical: capturedAttackRoll.isCritical ?? false,
-                    isFumble: capturedAttackRoll.isFumble ?? false,
-                    dice: serializeDice(capturedAttackRoll),
+                const rollPayload = capturedD20Roll ? {
+                    total: capturedD20Roll.total,
+                    formula: capturedD20Roll.formula,
+                    ...rollDetail(capturedD20Roll),
                 } : null;
 
                 const damagePayload = capturedDamageRolls.length > 0
@@ -470,7 +853,7 @@ Hooks.once('init', () => {
                         formula: r.formula,
                         type: r.options?.type ?? r.options?.types?.[0] ?? null,
                         isCritical: r.isCritical ?? false,
-                        dice: serializeDice(r),
+                        dice: rollDetail(r).dice,
                     }))
                     : null;
 
@@ -482,6 +865,7 @@ Hooks.once('init', () => {
                         ability: ability.name,
                         ...(rollPayload ? { roll: rollPayload } : {}),
                         ...(damagePayload ? { damageRolls: damagePayload } : {}),
+                        ...(placedTemplates ? { templates: placedTemplates } : {}),
                     },
                 });
 
@@ -515,7 +899,6 @@ Hooks.once('init', () => {
             handler: (data, context) => useAbilityHandler(data, context, 'item', 'use-item')
         });
 
-        // Modify actor experience
         router.addRoute({
             actionType: "modify-experience",
             handler: async (data, context) => {
@@ -527,7 +910,7 @@ Hooks.once('init', () => {
                     if (shouldReturn) return;
 
                     const { actorUuid, selected, amount } = data;
-                    if (!actorUuid && !selected) throw new Error("Either actorUuid or selected must be provided");
+                    if (!actorUuid && !selected) throw new Error("Either actorUuid or selected is required");
                     if (typeof amount !== 'number') throw new Error("amount must be a number");
 
                     let actor: any = null;
@@ -539,7 +922,7 @@ Hooks.once('init', () => {
                             throw new Error("No token selected");
                         }
                         if (selectedTokens.length > 1) {
-                            ModuleLogger.warn("Multiple tokens selected, using the first one.");
+                            ModuleLogger.warn("More than one token is selected. This route uses the first one.");
                         }
                         actor = selectedTokens[0].actor;
                     }
@@ -551,7 +934,7 @@ Hooks.once('init', () => {
                     }
 
                     const xp = actor.system.details?.xp;
-                    if (!xp) throw new Error(`Actor '${actor.name}' does not have experience points (may be an NPC or using milestone leveling)`);
+                    if (!xp) throw new Error(`Actor '${actor.name}' does not have experience points (it can be an NPC, or the world uses milestone leveling)`);
 
                     const currentXp = xp.value;
                     const newXp = currentXp + amount;
@@ -579,7 +962,6 @@ Hooks.once('init', () => {
             }
         });
 
-        // Short rest
         router.addRoute({
             actionType: "short-rest",
             handler: async (data, context) => {
@@ -591,7 +973,7 @@ Hooks.once('init', () => {
                     if (shouldReturn) return;
 
                     const { actorUuid, selected, autoHD, autoHDThreshold } = data;
-                    if (!actorUuid && !selected) throw new Error("Either actorUuid or selected must be provided");
+                    if (!actorUuid && !selected) throw new Error("Either actorUuid or selected is required");
 
                     let actor: any = null;
                     if (actorUuid) {
@@ -605,7 +987,7 @@ Hooks.once('init', () => {
                     if (!actor) throw new Error("Actor not found");
 
                     if (user) {
-                        assertWritePermission(actor, user, "perform a short rest on");
+                        assertWritePermission(actor, user, "do a short rest on");
                     }
 
                     const restOptions: any = { dialog: false, chat: true };
@@ -634,7 +1016,6 @@ Hooks.once('init', () => {
             }
         });
 
-        // Long rest
         router.addRoute({
             actionType: "long-rest",
             handler: async (data, context) => {
@@ -646,7 +1027,7 @@ Hooks.once('init', () => {
                     if (shouldReturn) return;
 
                     const { actorUuid, selected, newDay } = data;
-                    if (!actorUuid && !selected) throw new Error("Either actorUuid or selected must be provided");
+                    if (!actorUuid && !selected) throw new Error("Either actorUuid or selected is required");
 
                     let actor: any = null;
                     if (actorUuid) {
@@ -660,7 +1041,7 @@ Hooks.once('init', () => {
                     if (!actor) throw new Error("Actor not found");
 
                     if (user) {
-                        assertWritePermission(actor, user, "perform a long rest on");
+                        assertWritePermission(actor, user, "do a long rest on");
                     }
 
                     const restOptions: any = { dialog: false, chat: true };
@@ -689,7 +1070,6 @@ Hooks.once('init', () => {
             }
         });
 
-        // Skill check
         router.addRoute({
             actionType: "skill-check",
             handler: async (data, context) => {
@@ -700,7 +1080,9 @@ Hooks.once('init', () => {
                     const { user, shouldReturn } = resolveRequestUser(data, socketManager, "skill-check-result");
                     if (shouldReturn) return;
 
-                    const { actorUuid, skill, advantage, disadvantage, bonus, createChatMessage } = data;
+                    const { actorUuid, skill, advantage, disadvantage, bonus } = data;
+                    // The chat card is the default. Only an explicit false skips it.
+                    const createChatMessage = data.createChatMessage !== false;
                     if (!actorUuid) throw new Error("actorUuid is required");
                     if (!skill) throw new Error("skill is required");
 
@@ -709,59 +1091,12 @@ Hooks.once('init', () => {
                         throw new Error(`Invalid skill '${skill}'. Valid skills: ${validSkills.join(', ')}`);
                     }
 
-                    const actor: any = await fromUuid(actorUuid);
-                    if (!actor) throw new Error(`Actor not found with UUID: ${actorUuid}`);
+                    const actor: any = await actorFromUuid(actorUuid);
 
-                    if (user) {
-                        const serialized = serializeWithPermission(actor, user);
-                        if (!serialized) {
-                            throw new Error(`User '${user.name}' does not have permission to view actor '${actor.name}'`);
-                        }
-                    }
+                    if (user) assertWritePermission(actor, user, "roll for");
 
-                    let roll: any;
-                    const isV13 = getFoundryVersionMajor() >= 13;
-                    const isDnd5eV5 = getDnd5eMajor() >= 5;
-
-                    if (isDnd5eV5) {
-                        // dnd5e v5: advantage/disadvantage move into the config; the dialog
-                        // is skipped with configure:false and message.create must be explicit.
-                        const config: any = { skill };
-                        if (advantage) config.advantage = true;
-                        if (disadvantage) config.disadvantage = true;
-                        if (bonus) config.rolls = [{ parts: [bonus] }];
-
-                        const rolls = await actor.rollSkill(config, { configure: false }, { create: createChatMessage === true });
-                        roll = Array.isArray(rolls) ? rolls[0] : rolls;
-                    } else if (isV13) {
-                        // dnd5e v4 (Foundry v13): rollSkill(config, dialog, message)
-                        const config: any = { skill };
-                        if (bonus) config.rolls = [{ parts: [bonus] }];
-
-                        const dialogConfig: any = { configure: false };
-                        if (advantage) {
-                            dialogConfig.options = { advantageMode: 1 };
-                        } else if (disadvantage) {
-                            dialogConfig.options = { advantageMode: -1 };
-                        } else {
-                            dialogConfig.options = { advantageMode: 0 };
-                        }
-
-                        const messageConfig: any = {};
-                        if (createChatMessage !== undefined) messageConfig.create = createChatMessage;
-
-                        const rolls = await actor.rollSkill(config, dialogConfig, messageConfig);
-                        roll = rolls?.[0];
-                    } else {
-                        // dnd5e v3 (Foundry v12): rollSkill(skillId, options)
-                        const rollOptions: any = { fastForward: true };
-                        if (advantage) rollOptions.advantage = true;
-                        if (disadvantage) rollOptions.disadvantage = true;
-                        if (bonus) rollOptions.parts = [bonus];
-                        if (createChatMessage !== undefined) rollOptions.chatMessage = createChatMessage;
-
-                        roll = await actor.rollSkill(skill, rollOptions);
-                    }
+                    const roll: any = await rollActorD20(actor, "skill", skill, { advantage, disadvantage, bonus, createChatMessage });
+                    assertRolled(roll, actor, "skill check");
 
                     socketManager?.send({
                         type: "skill-check-result",
@@ -771,6 +1106,7 @@ Hooks.once('init', () => {
                             skill,
                             total: roll?.total,
                             formula: roll?.formula,
+                            ...rollDetail(roll),
                             result: roll?.result,
                         },
                     });
@@ -786,7 +1122,6 @@ Hooks.once('init', () => {
             }
         });
 
-        // Ability saving throw
         router.addRoute({
             actionType: "ability-save",
             handler: async (data, context) => {
@@ -797,7 +1132,9 @@ Hooks.once('init', () => {
                     const { user, shouldReturn } = resolveRequestUser(data, socketManager, "ability-save-result");
                     if (shouldReturn) return;
 
-                    const { actorUuid, ability, advantage, disadvantage, bonus, createChatMessage } = data;
+                    const { actorUuid, ability, advantage, disadvantage, bonus } = data;
+                    // The chat card is the default. Only an explicit false skips it.
+                    const createChatMessage = data.createChatMessage !== false;
                     if (!actorUuid) throw new Error("actorUuid is required");
                     if (!ability) throw new Error("ability is required");
 
@@ -806,58 +1143,12 @@ Hooks.once('init', () => {
                         throw new Error(`Invalid ability '${ability}'. Valid abilities: ${validAbilities.join(', ')}`);
                     }
 
-                    const actor: any = await fromUuid(actorUuid);
-                    if (!actor) throw new Error(`Actor not found with UUID: ${actorUuid}`);
+                    const actor: any = await actorFromUuid(actorUuid);
 
-                    if (user) {
-                        const serialized = serializeWithPermission(actor, user);
-                        if (!serialized) {
-                            throw new Error(`User '${user.name}' does not have permission to view actor '${actor.name}'`);
-                        }
-                    }
+                    if (user) assertWritePermission(actor, user, "roll for");
 
-                    let roll: any;
-                    const isV13 = getFoundryVersionMajor() >= 13;
-                    const isDnd5eV5 = getDnd5eMajor() >= 5;
-
-                    if (isDnd5eV5) {
-                        // dnd5e v5: advantage in config, dialog skipped, explicit message.create.
-                        const config: any = { ability };
-                        if (advantage) config.advantage = true;
-                        if (disadvantage) config.disadvantage = true;
-                        if (bonus) config.rolls = [{ parts: [bonus] }];
-
-                        const rolls = await actor.rollSavingThrow(config, { configure: false }, { create: createChatMessage === true });
-                        roll = Array.isArray(rolls) ? rolls[0] : rolls;
-                    } else if (isV13) {
-                        // dnd5e v4 (Foundry v13): rollSavingThrow(config, dialog, message)
-                        const config: any = { ability };
-                        if (bonus) config.rolls = [{ parts: [bonus] }];
-
-                        const dialogConfig: any = { configure: false };
-                        if (advantage) {
-                            dialogConfig.options = { advantageMode: 1 };
-                        } else if (disadvantage) {
-                            dialogConfig.options = { advantageMode: -1 };
-                        } else {
-                            dialogConfig.options = { advantageMode: 0 };
-                        }
-
-                        const messageConfig: any = {};
-                        if (createChatMessage !== undefined) messageConfig.create = createChatMessage;
-
-                        const rolls = await actor.rollSavingThrow(config, dialogConfig, messageConfig);
-                        roll = rolls?.[0];
-                    } else {
-                        // dnd5e v3 (Foundry v12): rollAbilitySave(abilityId, options)
-                        const rollOptions: any = { fastForward: true };
-                        if (advantage) rollOptions.advantage = true;
-                        if (disadvantage) rollOptions.disadvantage = true;
-                        if (bonus) rollOptions.parts = [bonus];
-                        if (createChatMessage !== undefined) rollOptions.chatMessage = createChatMessage;
-
-                        roll = await actor.rollAbilitySave(ability, rollOptions);
-                    }
+                    const roll: any = await rollActorD20(actor, "save", ability, { advantage, disadvantage, bonus, createChatMessage });
+                    assertRolled(roll, actor, "saving throw");
 
                     socketManager?.send({
                         type: "ability-save-result",
@@ -867,6 +1158,7 @@ Hooks.once('init', () => {
                             ability,
                             total: roll?.total,
                             formula: roll?.formula,
+                            ...rollDetail(roll),
                             result: roll?.result,
                         },
                     });
@@ -882,7 +1174,6 @@ Hooks.once('init', () => {
             }
         });
 
-        // Ability check (raw ability test)
         router.addRoute({
             actionType: "ability-check",
             handler: async (data, context) => {
@@ -893,7 +1184,9 @@ Hooks.once('init', () => {
                     const { user, shouldReturn } = resolveRequestUser(data, socketManager, "ability-check-result");
                     if (shouldReturn) return;
 
-                    const { actorUuid, ability, advantage, disadvantage, bonus, createChatMessage } = data;
+                    const { actorUuid, ability, advantage, disadvantage, bonus } = data;
+                    // The chat card is the default. Only an explicit false skips it.
+                    const createChatMessage = data.createChatMessage !== false;
                     if (!actorUuid) throw new Error("actorUuid is required");
                     if (!ability) throw new Error("ability is required");
 
@@ -902,58 +1195,12 @@ Hooks.once('init', () => {
                         throw new Error(`Invalid ability '${ability}'. Valid abilities: ${validAbilities.join(', ')}`);
                     }
 
-                    const actor: any = await fromUuid(actorUuid);
-                    if (!actor) throw new Error(`Actor not found with UUID: ${actorUuid}`);
+                    const actor: any = await actorFromUuid(actorUuid);
 
-                    if (user) {
-                        const serialized = serializeWithPermission(actor, user);
-                        if (!serialized) {
-                            throw new Error(`User '${user.name}' does not have permission to view actor '${actor.name}'`);
-                        }
-                    }
+                    if (user) assertWritePermission(actor, user, "roll for");
 
-                    let roll: any;
-                    const isV13 = getFoundryVersionMajor() >= 13;
-                    const isDnd5eV5 = getDnd5eMajor() >= 5;
-
-                    if (isDnd5eV5) {
-                        // dnd5e v5: advantage in config, dialog skipped, explicit message.create.
-                        const config: any = { ability };
-                        if (advantage) config.advantage = true;
-                        if (disadvantage) config.disadvantage = true;
-                        if (bonus) config.rolls = [{ parts: [bonus] }];
-
-                        const rolls = await actor.rollAbilityCheck(config, { configure: false }, { create: createChatMessage === true });
-                        roll = Array.isArray(rolls) ? rolls[0] : rolls;
-                    } else if (isV13) {
-                        // dnd5e v4 (Foundry v13): rollAbilityCheck(config, dialog, message)
-                        const config: any = { ability };
-                        if (bonus) config.rolls = [{ parts: [bonus] }];
-
-                        const dialogConfig: any = { configure: false };
-                        if (advantage) {
-                            dialogConfig.options = { advantageMode: 1 };
-                        } else if (disadvantage) {
-                            dialogConfig.options = { advantageMode: -1 };
-                        } else {
-                            dialogConfig.options = { advantageMode: 0 };
-                        }
-
-                        const messageConfig: any = {};
-                        if (createChatMessage !== undefined) messageConfig.create = createChatMessage;
-
-                        const rolls = await actor.rollAbilityCheck(config, dialogConfig, messageConfig);
-                        roll = rolls?.[0];
-                    } else {
-                        // dnd5e v3 (Foundry v12): rollAbilityTest(abilityId, options)
-                        const rollOptions: any = { fastForward: true };
-                        if (advantage) rollOptions.advantage = true;
-                        if (disadvantage) rollOptions.disadvantage = true;
-                        if (bonus) rollOptions.parts = [bonus];
-                        if (createChatMessage !== undefined) rollOptions.chatMessage = createChatMessage;
-
-                        roll = await actor.rollAbilityTest(ability, rollOptions);
-                    }
+                    const roll: any = await rollActorD20(actor, "check", ability, { advantage, disadvantage, bonus, createChatMessage });
+                    assertRolled(roll, actor, "ability check");
 
                     socketManager?.send({
                         type: "ability-check-result",
@@ -963,6 +1210,7 @@ Hooks.once('init', () => {
                             ability,
                             total: roll?.total,
                             formula: roll?.formula,
+                            ...rollDetail(roll),
                             result: roll?.result,
                         },
                     });
@@ -978,7 +1226,6 @@ Hooks.once('init', () => {
             }
         });
 
-        // Death saving throw
         router.addRoute({
             actionType: "death-save",
             handler: async (data, context) => {
@@ -989,53 +1236,29 @@ Hooks.once('init', () => {
                     const { user, shouldReturn } = resolveRequestUser(data, socketManager, "death-save-result");
                     if (shouldReturn) return;
 
-                    const { actorUuid, advantage, createChatMessage } = data;
+                    const { actorUuid, advantage } = data;
+                    // The chat card is the default. Only an explicit false skips it.
+                    const createChatMessage = data.createChatMessage !== false;
                     if (!actorUuid) throw new Error("actorUuid is required");
 
-                    const actor: any = await fromUuid(actorUuid);
-                    if (!actor) throw new Error(`Actor not found with UUID: ${actorUuid}`);
+                    const actor: any = await actorFromUuid(actorUuid);
 
                     if (user) {
                         assertWritePermission(actor, user, "roll death saves for");
                     }
 
-                    let roll: any;
-                    const isV13 = getFoundryVersionMajor() >= 13;
-                    const isDnd5eV5 = getDnd5eMajor() >= 5;
+                    const roll: any = await rollActorD20(actor, "death", null, { advantage, createChatMessage });
 
-                    if (isDnd5eV5) {
-                        // dnd5e v5: advantage in config, dialog skipped, explicit message.create.
-                        // Passing the v4 dialog.options.advantageMode here made rollDeathSave
-                        // throw internally ("reading 'target'"), so keep the config clean.
-                        const config: any = {};
-                        if (advantage) config.advantage = true;
-
-                        const rolls = await actor.rollDeathSave(config, { configure: false }, { create: createChatMessage === true });
-                        roll = Array.isArray(rolls) ? rolls[0] : rolls;
-                    } else if (isV13) {
-                        // dnd5e v4 (Foundry v13): rollDeathSave(config, dialog, message)
-                        const config: any = {};
-
-                        const dialogConfig: any = { configure: false };
-                        if (advantage) {
-                            dialogConfig.options = { advantageMode: 1 };
-                        } else {
-                            dialogConfig.options = { advantageMode: 0 };
+                    // dnd5e rolls no death save above 0 HP and returns nothing.
+                    if (typeof roll?.total !== "number") {
+                        const hp = Number(actor.system?.attributes?.hp?.value ?? 0);
+                        if (hp > 0) throw new Error(`${actor.name} has more than 0 HP, so it makes no death save`);
+                        const death = actor.system?.attributes?.death ?? {};
+                        if (death.success >= 3 || death.failure >= 3) {
+                            throw new Error(`${actor.name} has 3 death save successes or failures, so it makes no death save`);
                         }
-
-                        const messageConfig: any = {};
-                        if (createChatMessage !== undefined) messageConfig.create = createChatMessage;
-
-                        const rolls = await actor.rollDeathSave(config, dialogConfig, messageConfig);
-                        roll = rolls?.[0];
-                    } else {
-                        // dnd5e v3 (Foundry v12): rollDeathSave(options)
-                        const rollOptions: any = { fastForward: true };
-                        if (advantage) rollOptions.advantage = true;
-                        if (createChatMessage !== undefined) rollOptions.chatMessage = createChatMessage;
-
-                        roll = await actor.rollDeathSave(rollOptions);
                     }
+                    assertRolled(roll, actor, "death save");
 
                     const deathSaves = actor.system?.attributes?.death || {};
 
@@ -1046,6 +1269,7 @@ Hooks.once('init', () => {
                             actorUuid: actor.uuid,
                             total: roll?.total,
                             formula: roll?.formula,
+                            ...rollDetail(roll),
                             result: roll?.result,
                             deathSaves: {
                                 success: deathSaves.success || 0,
@@ -1065,7 +1289,6 @@ Hooks.once('init', () => {
             }
         });
 
-        // --- Shared helper: resolve actor by UUID or name ---
         const resolveActor = async (data: any): Promise<any> => {
             const { actorUuid, actorName } = data;
             if (!actorUuid && !actorName) throw new Error("actorUuid or actorName is required");
@@ -1081,7 +1304,6 @@ Hooks.once('init', () => {
             return actor;
         };
 
-        // --- Shared helper: resolve item on actor by UUID or name ---
         const resolveItem = (actor: any, data: any): any => {
             const { itemUuid, itemName } = data;
             if (!itemUuid && !itemName) throw new Error("itemUuid or itemName is required");
@@ -1097,8 +1319,6 @@ Hooks.once('init', () => {
             return item;
         };
 
-        // --- Concentration Tracking ---
-
         router.addRoute({
             actionType: "get-concentration",
             handler: async (data, context) => {
@@ -1113,7 +1333,7 @@ Hooks.once('init', () => {
 
                     if (user) {
                         const serialized = serializeWithPermission(actor, user);
-                        if (!serialized) throw new Error(`User '${user.name}' does not have permission to view actor '${actor.name}'`);
+                        if (!serialized) throw new Error(`Actor not found: ${data.actorUuid || data.actorName}`);
                     }
 
                     const concentrationEffect = actor.effects?.find((e: any) =>
@@ -1125,7 +1345,7 @@ Hooks.once('init', () => {
                         try {
                             const originItem: any = await fromUuid(concentrationEffect.origin);
                             spellName = originItem?.name || null;
-                        } catch { /* origin may not resolve */ }
+                        } catch { /* the origin can fail to resolve */ }
                     }
 
                     socketManager?.send({
@@ -1220,49 +1440,18 @@ Hooks.once('init', () => {
                         throw new Error(`Actor '${actor.name}' is not concentrating`);
                     }
 
-                    const { damage, advantage, disadvantage, bonus, createChatMessage } = data;
+                    const { damage, advantage, disadvantage, bonus } = data;
+                    // The chat card is the default. Only an explicit false skips it.
+                    const createChatMessage = data.createChatMessage !== false;
                     if (typeof damage !== 'number') throw new Error("damage must be a number");
 
                     const dc = Math.max(10, Math.floor(damage / 2));
 
-                    let roll: any;
-                    const isV13 = getFoundryVersionMajor() >= 13;
-                    const isDnd5eV5 = getDnd5eMajor() >= 5;
+                    const roll: any = await rollActorD20(actor, "save", "con", { advantage, disadvantage, bonus, createChatMessage });
+                    // Before the delete: a save that was not rolled is not a failed save.
+                    assertRolled(roll, actor, "concentration save");
 
-                    if (isDnd5eV5) {
-                        // dnd5e v5: advantage in config, dialog skipped, explicit message.create.
-                        const config: any = { ability: "con" };
-                        if (advantage) config.advantage = true;
-                        if (disadvantage) config.disadvantage = true;
-                        if (bonus) config.rolls = [{ parts: [bonus] }];
-
-                        const rolls = await actor.rollSavingThrow(config, { configure: false }, { create: createChatMessage === true });
-                        roll = Array.isArray(rolls) ? rolls[0] : rolls;
-                    } else if (isV13) {
-                        const config: any = { ability: "con" };
-                        if (bonus) config.rolls = [{ parts: [bonus] }];
-
-                        const dialogConfig: any = { configure: false };
-                        if (advantage) dialogConfig.options = { advantageMode: 1 };
-                        else if (disadvantage) dialogConfig.options = { advantageMode: -1 };
-                        else dialogConfig.options = { advantageMode: 0 };
-
-                        const messageConfig: any = {};
-                        if (createChatMessage !== undefined) messageConfig.create = createChatMessage;
-
-                        const rolls = await actor.rollSavingThrow(config, dialogConfig, messageConfig);
-                        roll = rolls?.[0];
-                    } else {
-                        const rollOptions: any = { fastForward: true };
-                        if (advantage) rollOptions.advantage = true;
-                        if (disadvantage) rollOptions.disadvantage = true;
-                        if (bonus) rollOptions.parts = [bonus];
-                        if (createChatMessage !== undefined) rollOptions.chatMessage = createChatMessage;
-
-                        roll = await actor.rollAbilitySave("con", rollOptions);
-                    }
-
-                    const maintained = (roll?.total ?? 0) >= dc;
+                    const maintained = roll.total >= dc;
 
                     if (!maintained) {
                         await actor.deleteEmbeddedDocuments("ActiveEffect", [concentrationEffect.id]);
@@ -1276,6 +1465,7 @@ Hooks.once('init', () => {
                             dc,
                             total: roll?.total,
                             formula: roll?.formula,
+                            ...rollDetail(roll),
                             result: roll?.result,
                             maintained,
                         },
@@ -1290,8 +1480,6 @@ Hooks.once('init', () => {
                 }
             }
         });
-
-        // --- Inventory Management ---
 
         router.addRoute({
             actionType: "equip-item",
@@ -1350,9 +1538,8 @@ Hooks.once('init', () => {
                     const attuned = data.attuned;
                     if (typeof attuned !== 'boolean') throw new Error("attuned must be a boolean");
 
-                    const isV13 = getFoundryVersionMajor() >= 13;
-
-                    if (isV13) {
+                    // dnd5e 3.2 and later have a boolean `attuned` on each Foundry version.
+                    if (item.system && "attuned" in item.system) {
                         await item.update({ "system.attuned": attuned });
                     } else {
                         const currentReq = item.system.attunement || 0;
@@ -1461,7 +1648,7 @@ Hooks.once('init', () => {
                 const socketManager = context?.socketManager;
                 ModuleLogger.info(`Received modify-currency request:`, data);
                 try {
-                    const { shouldReturn } = resolveRequestUser(data, socketManager, "modify-currency-result");
+                    const { user, shouldReturn } = resolveRequestUser(data, socketManager, "modify-currency-result");
                     if (shouldReturn) return;
 
                     const actorUuid = data.uuid || data.actorUuid;
@@ -1477,6 +1664,10 @@ Hooks.once('init', () => {
                     if (!actor || !("system" in actor)) {
                         socketManager?.send({ type: "modify-currency-result", requestId: data.requestId, error: `Actor not found: ${actorUuid}` });
                         return;
+                    }
+
+                    if (user) {
+                        assertWritePermission(actor, user, "modify currency on");
                     }
 
                     const currentAmount: number = (actor as any).system?.currency?.[currency] || 0;
@@ -1501,7 +1692,7 @@ Hooks.once('init', () => {
                 const socketManager = context?.socketManager;
                 ModuleLogger.info(`Received prepare-spell request:`, data);
                 try {
-                    const { shouldReturn } = resolveRequestUser(data, socketManager, "prepare-spell-result");
+                    const { user, shouldReturn } = resolveRequestUser(data, socketManager, "prepare-spell-result");
                     if (shouldReturn) return;
 
                     const actorUuid = data.uuid || data.actorUuid;
@@ -1517,6 +1708,10 @@ Hooks.once('init', () => {
                     if (!actor || !("items" in actor)) {
                         socketManager?.send({ type: "prepare-spell-result", requestId: data.requestId, error: `Actor not found: ${actorUuid}` });
                         return;
+                    }
+
+                    if (user) {
+                        assertWritePermission(actor, user, "prepare spells on");
                     }
 
                     const spell = (actor as any).items.find((i: any) =>

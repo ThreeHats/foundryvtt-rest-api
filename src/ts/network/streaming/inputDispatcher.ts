@@ -1,7 +1,5 @@
-/**
- * Input dispatcher for interactive sheet sessions.
- * Maps consumer input events to synthetic DOM events on the sheet element.
- */
+/** Maps input events from the API caller onto synthetic DOM events on the sheet
+ * element. */
 
 interface InputData {
     action: string;
@@ -20,10 +18,8 @@ interface InputData {
     };
 }
 
-/**
- * Find the deepest element at given (x, y) coordinates relative to the sheet container.
- * Uses getBoundingClientRect() which works for offscreen elements.
- */
+/** Coordinates are relative to the sheet container. Uses getBoundingClientRect(),
+ * which works for offscreen elements. */
 function findElementAtPoint(container: HTMLElement, x: number, y: number): HTMLElement {
     const containerRect = container.getBoundingClientRect();
     const absX = containerRect.left + x;
@@ -31,14 +27,13 @@ function findElementAtPoint(container: HTMLElement, x: number, y: number): HTMLE
 
     function walkChildren(el: HTMLElement): HTMLElement {
         const children = el.children;
-        // Walk backwards so elements rendered on top are checked first
+        // Backwards, so the topmost elements are checked first.
         for (let i = children.length - 1; i >= 0; i--) {
             const child = children[i] as HTMLElement;
             if (!child.getBoundingClientRect) continue;
 
             const rect = child.getBoundingClientRect();
             if (absX >= rect.left && absX <= rect.right && absY >= rect.top && absY <= rect.bottom) {
-                // Check deeper
                 return walkChildren(child);
             }
         }
@@ -58,14 +53,10 @@ function buildModifiers(modifiers?: InputData['modifiers']) {
 }
 
 /**
- * Try to handle Foundry v13 ApplicationV2 data-action elements directly.
- * These don't respond to synthetic events because ApplicationV2 binds
- * action handlers internally. Returns true if handled.
- */
-/**
- * Find a [data-action] element at (x, y) by checking all action elements' rects.
- * This handles absolutely-positioned elements (like vertical tabs at left:100%)
- * that findElementAtPoint misses because they're outside the parent's content box.
+ * v13 ApplicationV2 binds its data-action handlers internally, so those elements
+ * ignore synthetic events and must be driven directly. Matching on every action
+ * element's rect also catches the absolutely positioned ones (vertical tabs at
+ * left:100%) that findElementAtPoint misses.
  */
 async function tryHandleActionByCoords(sheetElement: HTMLElement, x: number, y: number, sheet?: any): Promise<boolean> {
     const containerRect = sheetElement.getBoundingClientRect();
@@ -84,9 +75,6 @@ async function tryHandleActionByCoords(sheetElement: HTMLElement, x: number, y: 
     return false;
 }
 
-/**
- * Handle a [data-action] element. Awaits async actions like changeTab.
- */
 async function handleActionElement(actionEl: HTMLElement, sheetElement: HTMLElement, sheet?: any): Promise<boolean> {
     const action = actionEl.getAttribute('data-action');
 
@@ -96,17 +84,16 @@ async function handleActionElement(actionEl: HTMLElement, sheetElement: HTMLElem
         if (!tabName) return false;
 
         if (sheet && typeof sheet.changeTab === 'function') {
-            // changeTab in v13 ApplicationV2 is async (triggers re-render)
+            // v13 ApplicationV2 changeTab is async: it triggers a re-render.
             const result = sheet.changeTab(tabName, groupName);
             if (result instanceof Promise) {
                 await result;
             }
-            // Extra settle time for the re-render to apply
             await new Promise<void>(r => setTimeout(r, 100));
             return true;
         }
 
-        // Fallback: manually toggle active classes
+        // Fallback: toggle the active classes by hand.
         const nav = actionEl.closest('nav.tabs');
         if (nav) {
             nav.querySelectorAll('.item').forEach(el => el.classList.remove('active'));
@@ -133,24 +120,17 @@ async function tryHandleAction(target: HTMLElement, sheetElement: HTMLElement, s
     return handleActionElement(actionEl, sheetElement, sheet);
 }
 
-/**
- * Dispatch a full click sequence on the sheet element at the given coordinates.
- * Fires the complete pointer + mouse event chain that browsers normally produce:
- * pointerdown → mousedown → pointerup → mouseup → click
- * Also handles Foundry v13 data-action elements directly.
- */
+/** Fires the full chain a browser would: pointerdown, mousedown, pointerup, mouseup,
+ * click. v13 data-action elements are handled directly instead. */
 async function dispatchClickSequence(sheetElement: HTMLElement, data: InputData, isDblClick = false, sheet?: any): Promise<void> {
     const x = data.x ?? 0;
     const y = data.y ?? 0;
     const target = findElementAtPoint(sheetElement, x, y);
 
-    // Try to handle Foundry v13 action elements by direct rect-checking
-    // (findElementAtPoint misses absolutely-positioned elements like tabs)
     if (await tryHandleActionByCoords(sheetElement, x, y, sheet)) {
         return;
     }
 
-    // Try via the element found by tree walk
     if (await tryHandleAction(target, sheetElement, sheet)) {
         return;
     }
@@ -173,7 +153,6 @@ async function dispatchClickSequence(sheetElement: HTMLElement, data: InputData,
         ...mods,
     };
 
-    // Pointer events
     target.dispatchEvent(new PointerEvent('pointerdown', { ...commonInit, buttons: 1, pointerId: 1, pointerType: 'mouse' }));
     target.dispatchEvent(new MouseEvent('mousedown', { ...commonInit, buttons: 1 }));
     target.dispatchEvent(new PointerEvent('pointerup', { ...commonInit, buttons: 0, pointerId: 1, pointerType: 'mouse' }));
@@ -184,7 +163,6 @@ async function dispatchClickSequence(sheetElement: HTMLElement, data: InputData,
         target.dispatchEvent(new MouseEvent('dblclick', { ...commonInit, buttons: 0 }));
     }
 
-    // Also try to focus the target if it's focusable
     if (typeof target.focus === 'function' && (
         target.tagName === 'INPUT' || target.tagName === 'SELECT' ||
         target.tagName === 'TEXTAREA' || target.tagName === 'BUTTON' ||
@@ -194,9 +172,6 @@ async function dispatchClickSequence(sheetElement: HTMLElement, data: InputData,
     }
 }
 
-/**
- * Dispatch a single mouse event (for mousedown/mouseup/contextmenu sent individually).
- */
 function dispatchSingleMouseEvent(sheetElement: HTMLElement, data: InputData): void {
     const x = data.x ?? 0;
     const y = data.y ?? 0;
@@ -218,7 +193,6 @@ function dispatchSingleMouseEvent(sheetElement: HTMLElement, data: InputData): v
         ...buildModifiers(data.modifiers),
     };
 
-    // Also dispatch matching pointer event
     const pointerInit = {
         ...eventInit,
         pointerId: 1,
@@ -234,16 +208,13 @@ function dispatchSingleMouseEvent(sheetElement: HTMLElement, data: InputData): v
     target.dispatchEvent(new MouseEvent(data.action, eventInit));
 }
 
-/**
- * Handle scroll by programmatically scrolling the container.
- * Synthetic WheelEvent dispatches don't cause actual scrolling (browser security).
- */
+/** Browsers block scrolling from a synthetic WheelEvent, thus scroll the container
+ * directly. */
 function dispatchScrollEvent(sheetElement: HTMLElement, data: InputData): void {
     const deltaX = data.deltaX ?? 0;
     const deltaY = data.deltaY ?? 0;
 
-    // Find scrollable containers within the sheet
-    // Try common Foundry sheet scroll containers
+    // Common Foundry sheet scroll containers, outermost last.
     const scrollTargets = [
         sheetElement.querySelector('.window-content'),
         sheetElement.querySelector('.sheet-body'),
@@ -255,7 +226,6 @@ function dispatchScrollEvent(sheetElement: HTMLElement, data: InputData): void {
     for (const target of scrollTargets) {
         if (!target) continue;
         const el = target as HTMLElement;
-        // Check if this element is actually scrollable
         if (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth) {
             el.scrollBy({ left: deltaX, top: deltaY });
             return;
@@ -263,11 +233,7 @@ function dispatchScrollEvent(sheetElement: HTMLElement, data: InputData): void {
     }
 }
 
-/**
- * Dispatch a keyboard event on the focused element within the sheet.
- */
 function dispatchKeyEvent(sheetElement: HTMLElement, data: InputData): void {
-    // Use the active element if it's within the sheet, otherwise use the sheet itself
     let target: HTMLElement = sheetElement;
     if (document.activeElement && sheetElement.contains(document.activeElement)) {
         target = document.activeElement as HTMLElement;
@@ -285,12 +251,7 @@ function dispatchKeyEvent(sheetElement: HTMLElement, data: InputData): void {
     target.dispatchEvent(event);
 }
 
-/**
- * Dispatch an input event based on the action type.
- * @param sheetElement The sheet's DOM element
- * @param data The input data from the consumer
- * @param sheet Optional reference to the Foundry sheet/app instance for direct API calls
- */
+/** `sheet` is the Foundry app instance, used for direct API calls such as changeTab. */
 export async function dispatchInput(sheetElement: HTMLElement, data: InputData, sheet?: any): Promise<void> {
     switch (data.action) {
         case 'click':
@@ -312,6 +273,6 @@ export async function dispatchInput(sheetElement: HTMLElement, data: InputData, 
             dispatchKeyEvent(sheetElement, data);
             break;
         default:
-            throw new Error(`Unknown input action: ${data.action}`);
+            throw new Error(`Unknown input action: '${data.action}'. Use click, dblclick, mousedown, mouseup, contextmenu, scroll, keydown or keyup`);
     }
 }

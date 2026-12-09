@@ -1,66 +1,14 @@
-// src/styles/style.scss
-.message-container {
-  flex: 1;
-  overflow-y: auto;
-  margin-bottom: 10px;
-  padding: 10px;
-  border: 1px solid #666;
-  background: rgba(0, 0, 0, 0.05);
-  max-height: 300px;
-  
-  .message {
-    margin-bottom: 8px;
-    padding-bottom: 8px;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.1);
-    
-    .sender {
-      font-weight: bold;
-      margin-right: 5px;
-    }
-    
-    .content {
-      flex: 1;
-    }
-    
-    .timestamp {
-      font-size: 0.8em;
-      color: #888;
-      margin-left: 10px;
-    }
-  }
-}
-
-.message-input-container {
-  display: flex;
-  
-  input {
-    flex: 1;
-    margin-right: 5px;
-    height: 28px;
-  }
-  
-  button {
-    width: 36px;
-    height: 36px;
-  }
-}
-
-// put the show info button below the API key input
-[data-settings-key="foundry-rest-api.apiKey"] > .form-fields {
-    flex-direction: column !important;
-}
-
-// prevent long URLs in dialogs from overflowing
+// Stop long URLs in dialogs from overflowing.
 .dialog code {
     word-break: break-all;
     overflow-wrap: break-word;
 }
 
-// Keep the connection dialog's many footer buttons on a single row in every
-// Foundry version. V12 gives footer buttons a 180px min-width (7 × 180px
-// overflows the 560px window), so lift it and let buttons shrink to content;
-// nowrap on the footer overrides V13's wrapping default, and nowrap labels
-// stop multi-word buttons from breaking onto two lines as they shrink.
+// Keep the connection dialog's footer buttons on one row in every Foundry
+// version. v12 gives a footer button a 180px min-width, and 7 of them overflow
+// the 560px window, so lift it and let the buttons shrink to their content.
+// nowrap on the footer overrides the v13 wrapping default, and nowrap labels
+// stop a multi-word button from breaking onto two lines as it shrinks.
 .application.dialog.rest-api-connection-dialog .standard-form .form-footer {
     flex-wrap: nowrap;
 

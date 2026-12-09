@@ -1,16 +1,19 @@
 import { Router } from "./baseRouter";
 import { ModuleLogger } from "../../utils/logger";
 import { deepSerializeEntity } from "../../utils/serialization";
-import { resolveRequestUser, serializeWithPermission, filterByPermission, assertWritePermission } from "../../utils/permissions";
-import { moduleId, SETTINGS } from "../../constants";
-import { searchIndex } from "../../utils/searchIndex";
+import { resolveRequestUser, serializeWithPermission, filterByPermission, hasPermission, assertWritePermission, assertDocumentWriteAllowed, assertAttributeWriteAllowed, assertNoGMOnlyTopLevelKeys, assertScriptBehaviorWriteAllowed, assertUserCreateAllowed, isGMOnlyKeyPath } from "../../utils/permissions";
+import { getSystemAdapter, itemQuantityPath } from "../../systems/adapter";
+import { parseFields, pickFields } from "../../utils/fields";
+import { resolveSourceItem } from "./items";
+import { serializeSceneFor } from "./scene";
+import { canUserSeeCanvasDocument, lineOfSightFilter } from "./canvas";
+import { canUserReadPage } from "./journal";
 
-// Document.update() upserts embedded docs by _id but never deletes ones absent from
-// the incoming array, so a fullSync needs to reconcile removals explicitly.
-
-// Maps each of a document's embedded collection fields to its document type, read from
-// the document's own metadata so every type is covered and each field resolves correctly
-// (a Scene's `sounds` are AmbientSound; a Playlist's are PlaylistSound).
+/**
+ * Read from the document's own metadata, because the same field name maps to
+ * different types per document (Scene.sounds is AmbientSound, Playlist.sounds is
+ * PlaylistSound).
+ */
 function embeddedFieldMap(entity: any): Record<string, string> {
   const embedded = (entity?.constructor as any)?.metadata?.embedded ?? {};
   const map: Record<string, string> = {};
@@ -20,13 +23,12 @@ function embeddedFieldMap(entity: any): Record<string, string> {
   return map;
 }
 
-// Docs the system re-derives every cycle (e.g. item-transferred ActiveEffects) are
-// legitimately absent from a source payload; never reconcile-delete them.
+// Re-derived each cycle (e.g. transferred ActiveEffects), so their absence from a
+// source payload is expected and must not trigger a delete.
 function isDerivedEmbedded(doc: any): boolean {
   return !!doc?.transfer || (!!doc?.origin && doc?.origin !== doc?.parent?.uuid);
 }
 
-// Snapshot of embedded ids per field, taken before an update to compare against.
 function snapshotEmbeddedIds(entity: any): Record<string, Set<string>> {
   const snap: Record<string, Set<string>> = {};
   for (const field of Object.keys(embeddedFieldMap(entity))) {
@@ -36,8 +38,10 @@ function snapshotEmbeddedIds(entity: any): Record<string, Set<string>> {
   return snap;
 }
 
-// Deletes embedded docs the source removed. Skips fields whose update() threw, id-less
-// (untrustworthy) arrays, and system-derived docs — i.e. anything not genuinely removed.
+// Document.update() upserts embedded docs by _id but never deletes ones absent from
+// the incoming array, so a fullSync needs to reconcile removals explicitly.
+// Deletes only what the source really removed: skips fields whose update() threw,
+// id-less arrays (untrustworthy), and derived documents.
 async function reconcileEmbeddedDocs(
   entity: any,
   incomingData: any,
@@ -59,7 +63,7 @@ async function reconcileEmbeddedDocs(
     try {
       await entity.deleteEmbeddedDocuments(docType, toDelete, opts);
     } catch {
-      // Tolerate per-id failures (e.g. a concurrent removal) so one can't abort the rest.
+      // A concurrent removal must not stop the other deletes.
       for (const id of toDelete) {
         if (entity[field]?.get(id)) {
           try { await entity.deleteEmbeddedDocuments(docType, [id], opts); } catch { /* ignore */ }
@@ -69,17 +73,134 @@ async function reconcileEmbeddedDocs(
   }
 }
 
-export const router = new Router("entityRouter");
+/** A throw is not always an Error. An undefined `error` drops the key, and the relay reads that as a success. */
+function errorText(error: unknown): string {
+  return (error as Error)?.message ?? String(error);
+}
 
 /**
- * Returns true if the given scope is absent from the _scopes list forwarded
- * by the relay. Absence (undefined) means the request came from a master key,
- * which has unrestricted access.
+ * The get-canvas-documents rule for a document on a scene, or below one (the
+ * actor of a token). False when the rule hides it from the user.
  */
-function lacksScope(scopes: string[] | undefined, required: string): boolean {
-  if (scopes === undefined) return false; // master key — no restriction
-  return !scopes.includes(required);
+function canUserSeeOnCanvas(entity: any, user: User): boolean {
+  if (user.isGM) return true;
+  for (let doc = entity, depth = 0; doc && depth < 10; doc = doc.parent, depth++) {
+    const scene = doc.parent;
+    if (scene?.documentName !== "Scene") continue;
+    const field = scene.constructor?.metadata?.embedded?.[doc.documentName] ?? doc.collectionName;
+    if (typeof field !== "string") return false;
+    if (!canUserSeeCanvasDocument(doc, field, user)) return false;
+    const inSight = field === "tokens" ? lineOfSightFilter(scene, user) : null;
+    return !inSight || inSight(doc);
+  }
+  return true;
 }
+
+/** The data of a JournalEntry for a claimed user, without the pages that Foundry hides from that user. */
+export function journalDataFor(entry: any, data: any, user: User): any {
+  if (user.isGM || entry?.documentName !== "JournalEntry" || !Array.isArray(data?.pages)) return data;
+  const pages = data.pages.filter((page: any) => {
+    const doc = entry.pages?.get?.(page?._id);
+    return !!doc && canUserReadPage(doc, user);
+  });
+  return { ...data, pages };
+}
+
+/** The data of the `entity` read for a claimed user. Null when the user has no permission on the document. */
+function serializeEntityFor(entity: any, user: User): any {
+  if (entity.documentName === "Scene") return serializeSceneFor(entity, user);
+  return journalDataFor(entity, serializeWithPermission(entity, user), user);
+}
+
+/** False when the `entity` read gives the user no data of the document. */
+export function canUserReadEntity(entity: any, user: User): boolean {
+  return canUserSeeOnCanvas(entity, user) && hasPermission(entity, user, "LIMITED");
+}
+
+/**
+ * The document in the reply of a write, for a claimed user who is not a GM: the
+ * data of the `entity` read. Foundry permits some writes to a user who cannot
+ * read the document (the door state of a wall), thus null is a possible result.
+ */
+export function readEntityFor(entity: any, user: User): any {
+  return entity && canUserReadEntity(entity, user) ? serializeEntityFor(entity, user) : null;
+}
+
+/** The classes whose Foundry create permission is not `<CLASS>_CREATE`. */
+const CREATE_PERMISSION_NAMES: Record<string, string | undefined> = {
+  JournalEntry: "JOURNAL_CREATE",
+  MeasuredTemplate: "TEMPLATE_CREATE"
+};
+
+/** The ID of a folder value. A folder UUID (`Folder.<id>`) gives its ID. */
+function folderIdOf(value: string): string {
+  return value.replace(/^Folder\./, "");
+}
+
+/** True when `folder` is the folder with the ID `id`, or is below it. */
+function isFolderOrBelow(folder: any, id: unknown): boolean {
+  if (typeof id !== "string" || !id) return false;
+  for (let current = folder, depth = 0; current && depth < 20; current = current.folder, depth++) {
+    if (current.id === id) return true;
+  }
+  return false;
+}
+
+/**
+ * The folder of a `create` request.
+ *
+ * The `folder` parameter wins. With no `folder` parameter, the `folder` of
+ * `data` applies, but only when it is the ID or the UUID of a world folder for
+ * this document class. A document from a different world has a folder ID that
+ * this world does not have. Such a document goes to the root, and the reply has
+ * a warning.
+ *
+ * For a Folder document, the `folder` of `data` is the parent folder. It must
+ * have the `type` of the new folder. With `override`, it cannot be the stored
+ * folder itself or a folder below it.
+ *
+ * `named` is false when the request names no folder at all. The override path
+ * then does not write `folder`.
+ */
+function resolveCreateFolder(data: any): { folder: string | null; named: boolean; warning?: string } {
+  if (typeof data.folder === "string" && data.folder) {
+    return { folder: folderIdOf(data.folder), named: true };
+  }
+  const source = data.data;
+  if (!source || typeof source !== "object" || !Object.prototype.hasOwnProperty.call(source, "folder")) {
+    return { folder: null, named: false };
+  }
+  const raw = source.folder;
+  // A null `folder` in `data` names the root.
+  if (raw === null || raw === undefined || raw === "") return { folder: null, named: true };
+  const id = typeof raw === "string" ? folderIdOf(raw) : null;
+  const found = id ? (game as any).folders?.get(id) : null;
+  const shown = (typeof raw === "string" ? raw : JSON.stringify(raw)).slice(0, 100);
+  if (data.entityType === "Folder") {
+    if (found && isFolderOrBelow(found, source._id)) {
+      // Only an override can name such a parent. The stored folder stays where it is.
+      return {
+        folder: null,
+        named: false,
+        warning: `The folder '${shown}' of 'data' is this folder or is below it. This folder stays where it is.`
+      };
+    }
+    if (found && typeof source.type === "string" && found.type === source.type) return { folder: id, named: true };
+    return {
+      folder: null,
+      named: true,
+      warning: `The folder '${shown}' of 'data' is not a folder of this world with the type of the new folder. The new folder has no parent folder.`
+    };
+  }
+  if (found && found.type === data.entityType) return { folder: id, named: true };
+  return {
+    folder: null,
+    named: true,
+    warning: `The folder '${shown}' of 'data' is not in this world. The document has no folder.`
+  };
+}
+
+export const router = new Router("entityRouter");
 
 router.addRoute({
   actionType: "entity",
@@ -90,6 +211,9 @@ router.addRoute({
     try {
       const { user, shouldReturn } = resolveRequestUser(data, socketManager, "entity-result");
       if (shouldReturn) return;
+
+      // This line reads only the request. A bad `fields` value stops the read.
+      const fieldPaths = parseFields(data.fields);
 
       let entity;
       let entityData: any = [];
@@ -104,7 +228,7 @@ router.addRoute({
             } else {
               entity = token.document;
             }
-            if (entity) {
+            if (entity && (!user || canUserSeeOnCanvas(entity, user))) {
               entityUUID = entity.uuid;
               rawEntities.push(entity);
             }
@@ -118,9 +242,12 @@ router.addRoute({
         }
       } else {
         entity = await fromUuid(data.uuid);
-        if (entity) {
+        if (entity && user && !canUserSeeOnCanvas(entity, user)) {
+          // The 'not found' reply, so the caller does not learn that the document exists.
+          entityData = null;
+        } else if (entity) {
           if (user) {
-            entityData = serializeWithPermission(entity, user);
+            entityData = serializeEntityFor(entity, user);
             if (!entityData) {
               socketManager?.send({
                 type: "entity-result",
@@ -151,13 +278,18 @@ router.addRoute({
         return;
       }
 
-      ModuleLogger.info(`Sending entity data for: ${data.uuid}`, entityData);
+      // `fields` is the last step. `entityData` is the output of the permission
+      // step, and it is the only input of the selection. The selection only removes
+      // keys, thus a user gets a part of the data that the user gets with no `fields`.
+      const replyData = fieldPaths ? pickFields(entityData, fieldPaths) : entityData;
+
+      ModuleLogger.info(`Sending entity data for: ${data.uuid}`, replyData);
 
       socketManager?.send({
         type: "entity-result",
         requestId: data.requestId,
         uuid: entityUUID,
-        data: entityData,
+        data: replyData,
       });
     } catch (error) {
       ModuleLogger.error(`Error getting entity:`, error);
@@ -165,16 +297,17 @@ router.addRoute({
         type: "entity-result",
         requestId: data.requestId,
         uuid: data.uuid,
-        error: (error as Error).message,
+        error: errorText(error),
         data: null,
       });
     }
   },
 });
 
-// Handle entity creation
 router.addRoute({
   actionType: "create",
+  // The caller names the document class, thus the class rule runs in reflect().
+  writesDocuments: { operation: "create", documentTypeField: "entityType", dataField: "data" },
   handler: async (data, context) => {
     const socketManager = context?.socketManager;
     ModuleLogger.info(`Received create entity request for type: ${data.entityType}`);
@@ -184,51 +317,43 @@ router.addRoute({
       if (shouldReturn) return;
 
       if (user) {
-        // Check if user has permission to create this document type
-        const createPermission = `${data.entityType.toUpperCase()}_CREATE`;
+        const createPermission = CREATE_PERMISSION_NAMES[data.entityType] ?? `${data.entityType.toUpperCase()}_CREATE`;
         if (!(user as any).can(createPermission) && !user.isGM) {
           throw new Error(`User '${user.name}' does not have permission to create ${data.entityType} documents`);
         }
       }
 
-      if (data.entityType === "Macro") {
-        if (!game.settings.get(moduleId, SETTINGS.ALLOW_MACRO_WRITE)) {
-          socketManager?.send({
-            type: "create-result",
-            requestId: data.requestId,
-            error: "Macro creation is disabled in REST API module settings. A GM must enable 'Allow Macro Creation/Editing' to allow this."
-          });
-          return;
-        }
-        if (lacksScope(data._scopes, "macro:write")) {
-          socketManager?.send({
-            type: "create-result",
-            requestId: data.requestId,
-            error: "macro:write scope is required to create macros"
-          });
-          return;
-        }
-      }
+      assertDocumentWriteAllowed({ documentName: data.entityType }, data, "create");
+      assertScriptBehaviorWriteAllowed({ documentName: data.entityType }, data.data, data);
 
       const DocumentClass = getDocumentClass(data.entityType);
       if (!DocumentClass) {
         throw new Error(`Invalid entity type: ${data.entityType}`);
       }
 
-      const createData = {
-        ...data.data,
-        folder: data.folder || null
-      };
+      const { folder, named: folderNamed, warning } = resolveCreateFolder(data);
+      const createData = { ...data.data, folder };
 
       const createOptions: any = {};
       if (data.fullSync) createOptions.fullSync = true;
       if (data.keepId && createData._id) createOptions.keepId = true;
 
-      // An incoming id that already exists is updated in place rather than re-created
-      // (create() with keepId throws on a taken id; without keepId it mints a duplicate).
+      // An existing id is updated, not re-created: create({keepId}) throws on a used
+      // id, and without keepId it duplicates.
       if (createData._id) {
         const collection = game.collections.get(data.entityType);
-        const existing = collection?.get(createData._id);
+        // Only world collections support duplicate detection. Elsewhere `existing`
+        // resolves to undefined and create({keepId}) throws opaquely. Fail early.
+        if (!collection) {
+          socketManager?.send({
+            type: "create-result",
+            requestId: data.requestId,
+            error: `Cannot create a ${data.entityType} with an explicit _id: ${data.entityType} is not a world collection, so duplicate-id detection and override/update-in-place are not supported for this type. Omit _id (and override/keepId) to create a new document.`,
+            message: "Failed to create entity"
+          });
+          return;
+        }
+        const existing = collection.get(createData._id);
         if (existing && !data.override) {
           socketManager?.send({
             type: "create-result",
@@ -252,29 +377,52 @@ router.addRoute({
 
           const updateData: any = { ...createData };
           delete updateData._id;
+          // The request names no folder, thus the document stays where it is.
+          if (!folderNamed) delete updateData.folder;
+          // Only the stored document tells which behavior a write changes.
+          assertScriptBehaviorWriteAllowed(existing, updateData, data);
+          if (user) {
+            assertWritePermission(existing, user, "override", { action: "update", data: updateData });
+          }
+          if (user && !user.isGM) {
+            assertNoGMOnlyTopLevelKeys(updateData, user, "override", existing);
+          }
           const updateOpts: any = {};
           if (data.fullSync) updateOpts.fullSync = true;
 
           const embeddedFields = new Set(Object.keys(embeddedFieldMap(existing)));
           const priorIds = data.fullSync ? snapshotEmbeddedIds(existing) : {};
 
-          // Apply core fields, then each embedded collection separately so one failing
-          // embedded array can't roll back the whole (atomic) update.
           const coreData: any = {};
           const embeddedData: any = {};
           for (const [k, v] of Object.entries(updateData)) {
             if (Array.isArray(v) && embeddedFields.has(k)) embeddedData[k] = v;
             else coreData[k] = v;
           }
-          await (existing as any).update(coreData, updateOpts);
-          // Failed fields are excluded from reconcile so it can't delete unreplaced docs.
+
+          // The reconcile skips these, so it cannot delete what was never replaced.
           const failedFields = new Set<string>();
-          for (const [field, arr] of Object.entries(embeddedData)) {
+
+          // One write, one hook cycle, one re-render instead of N+1. A failure applies
+          // nothing, and the split path below isolates a bad embedded array.
+          let batched = false;
+          if (Object.keys(embeddedData).length > 0) {
             try {
-              await (existing as any).update({ [field]: arr }, updateOpts);
+              await (existing as any).update({ ...coreData, ...embeddedData }, updateOpts);
+              batched = true;
             } catch (e) {
-              failedFields.add(field);
-              ModuleLogger.debug(`embedded "${field}" apply failed for ${createData._id}: ${(e as Error).message}`);
+              ModuleLogger.debug(`combined update failed for ${createData._id}. Retrying per collection: ${(e as Error).message}`);
+            }
+          }
+          if (!batched) {
+            await (existing as any).update(coreData, updateOpts);
+            for (const [field, arr] of Object.entries(embeddedData)) {
+              try {
+                await (existing as any).update({ [field]: arr }, updateOpts);
+              } catch (e) {
+                failedFields.add(field);
+                ModuleLogger.debug(`embedded "${field}" apply failed for ${createData._id}: ${(e as Error).message}`);
+              }
             }
           }
           if (data.fullSync) await reconcileEmbeddedDocs(existing as any, updateData, updateOpts, priorIds, failedFields);
@@ -282,201 +430,142 @@ router.addRoute({
             type: "create-result",
             requestId: data.requestId,
             uuid: (existing as any).uuid,
-            entity: (existing as any).toObject()
+            // A player gets the data of the entity read, as from `update`.
+            entity: user && !user.isGM ? readEntityFor(existing, user) : (existing as any).toObject(),
+            ...(warning ? { warning } : {})
           });
           return;
         }
       }
 
+      if (user && data.entityType === "User") {
+        assertUserCreateAllowed(DocumentClass, createData, user);
+      }
+
       const entity = await DocumentClass.create(createData, createOptions);
 
       if (!entity) {
-        throw new Error("Failed to create entity");
+        throw new Error("Could not create the entity");
       }
 
       socketManager?.send({
         type: "create-result",
         requestId: data.requestId,
         uuid: entity.uuid,
-        entity: entity.toObject()
+        entity: entity.toObject(),
+        ...(warning ? { warning } : {})
       });
     } catch (error) {
       ModuleLogger.error(`Error creating entity:`, error);
       socketManager?.send({
         type: "create-result",
         requestId: data.requestId,
-        error: (error as Error).message,
+        error: errorText(error),
         message: "Failed to create entity"
       });
     }
   }
 });
 
-// Handle decrease attribute request
-router.addRoute({
-  actionType: "decrease",
-  handler: async (data, context) => {
-    const socketManager = context?.socketManager;
-    ModuleLogger.info(`Received decrease attribute request for attribute: ${data.attribute}, amount: ${data.amount}`);
+// decrease and increase are one handler with the sign of the change.
+for (const [actionType, sign] of [["decrease", -1], ["increase", 1]] as const) {
+  const resultType = `${actionType}-result`;
+  router.addRoute({
+    actionType,
+    writesDocuments: {
+      operation: actionType,
+      uuidFields: ["uuid"],
+      attributeField: "attribute",
+      allowsSelected: true
+    },
+    handler: async (data, context) => {
+      const socketManager = context?.socketManager;
+      ModuleLogger.info(`Received ${actionType} attribute request for attribute: ${data.attribute}, amount: ${data.amount}`);
 
-    try {
-      const { user, shouldReturn } = resolveRequestUser(data, socketManager, "decrease-result");
-      if (shouldReturn) return;
+      try {
+        const { user, shouldReturn } = resolveRequestUser(data, socketManager, resultType);
+        if (shouldReturn) return;
 
-      if (!data.uuid && !data.selected) {
-        throw new Error("UUID or selected is required");
-      }
-      if (!data.attribute) throw new Error("Attribute path is required");
-      if (typeof data.amount !== 'number') throw new Error("Amount must be a number");
+        if (!data.uuid && !data.selected) {
+          throw new Error("UUID or selected is required");
+        }
+        if (!data.attribute) throw new Error("Attribute path is required");
+        if (typeof data.amount !== 'number') throw new Error("Amount must be a number");
 
-      const entities = [];
-      if (data.selected) {
-        const controlledTokens = canvas?.tokens?.controlled || [];
-        for (const token of controlledTokens) {
-          if (token.actor) {
-            entities.push(token.actor);
+        const entities = [];
+        if (data.selected) {
+          const controlledTokens = canvas?.tokens?.controlled || [];
+          for (const token of controlledTokens) {
+            if (token.actor) {
+              entities.push(token.actor);
+            }
+          }
+        } else if (data.uuid) {
+          const entity = await fromUuid(data.uuid);
+          if (entity) {
+            entities.push(entity);
           }
         }
-      } else if (data.uuid) {
-        const entity = await fromUuid(data.uuid);
-        if (entity) {
-          entities.push(entity);
+
+        if (entities.length === 0) {
+          throw new Error("No entities found to modify");
         }
-      }
 
-      if (entities.length === 0) {
-        throw new Error("No entities found to modify");
-      }
-
-      if (user) {
         for (const entity of entities) {
-          assertWritePermission(entity, user, "decrease attribute on");
-        }
-      }
-
-      const results = [];
-      for (const entity of entities) {
-        const currentValue = foundry.utils.getProperty(entity, data.attribute);
-        if (typeof currentValue !== 'number') {
-          throw new Error(`Attribute ${data.attribute} is not a number, found: ${typeof currentValue}`);
+          assertDocumentWriteAllowed(entity, data, actionType);
+          assertAttributeWriteAllowed(entity, data.attribute, actionType);
         }
 
-        const newValue = currentValue - data.amount;
-        const updateData: { [key: string]: number } = {};
-        updateData[data.attribute] = newValue;
-
-        await entity.update(updateData);
-
-        results.push({
-          uuid: (entity as any).uuid,
-          attribute: data.attribute,
-          oldValue: currentValue,
-          newValue: newValue
-        });
-      }
-
-      socketManager?.send({
-        type: "decrease-result",
-        requestId: data.requestId,
-        results,
-        success: true
-      });
-    } catch (error) {
-      ModuleLogger.error(`Error decreasing attribute:`, error);
-      socketManager?.send({
-        type: "decrease-result",
-        requestId: data.requestId,
-        success: false,
-        error: (error as Error).message
-      });
-    }
-  }
-});
-
-// Handle increase attribute request
-router.addRoute({
-  actionType: "increase",
-  handler: async (data, context) => {
-    const socketManager = context?.socketManager;
-    ModuleLogger.info(`Received increase attribute request for attribute: ${data.attribute}, amount: ${data.amount}`);
-
-    try {
-      const { user, shouldReturn } = resolveRequestUser(data, socketManager, "increase-result");
-      if (shouldReturn) return;
-
-      if (!data.uuid && !data.selected) {
-        throw new Error("UUID or selected is required");
-      }
-      if (!data.attribute) throw new Error("Attribute path is required");
-      if (typeof data.amount !== 'number') throw new Error("Amount must be a number");
-
-      const entities = [];
-      if (data.selected) {
-        const controlledTokens = canvas?.tokens?.controlled || [];
-        for (const token of controlledTokens) {
-          if (token.actor) {
-            entities.push(token.actor);
+        if (user) {
+          for (const entity of entities) {
+            assertWritePermission(entity, user, `${actionType} attribute on`);
+            // The same keys that update refuses for a player.
+            if (!user.isGM && isGMOnlyKeyPath(String(data.attribute).split("."), entity)) {
+              throw new Error(`User '${user.name}' must be a GM to ${actionType} the attribute path '${data.attribute}'`);
+            }
           }
         }
-      } else if (data.uuid) {
-        const entity = await fromUuid(data.uuid);
-        if (entity) {
-          entities.push(entity);
-        }
-      }
 
-      if (entities.length === 0) {
-        throw new Error("No entities found to modify");
-      }
-
-      if (user) {
+        const results = [];
         for (const entity of entities) {
-          assertWritePermission(entity, user, "increase attribute on");
+          const currentValue = foundry.utils.getProperty(entity, data.attribute);
+          if (typeof currentValue !== 'number') {
+            throw new Error(`Attribute ${data.attribute} is not a number, found: ${typeof currentValue}`);
+          }
+
+          const newValue = currentValue + sign * data.amount;
+          await entity.update({ [data.attribute]: newValue });
+
+          results.push({
+            uuid: (entity as any).uuid,
+            attribute: data.attribute,
+            oldValue: currentValue,
+            newValue: newValue
+          });
         }
-      }
 
-      const results = [];
-      for (const entity of entities) {
-        const currentValue = foundry.utils.getProperty(entity, data.attribute);
-        if (typeof currentValue !== 'number') {
-          throw new Error(`Attribute ${data.attribute} is not a number, found: ${typeof currentValue}`);
-        }
-
-        const newValue = currentValue + data.amount;
-        const updateData: { [key: string]: unknown } = {};
-        updateData[data.attribute] = newValue;
-
-        await entity.update(updateData);
-
-        results.push({
-          uuid: (entity as any).uuid,
-          attribute: data.attribute,
-          oldValue: currentValue,
-          newValue: newValue
+        socketManager?.send({
+          type: resultType,
+          requestId: data.requestId,
+          results,
+          success: true
+        });
+      } catch (error) {
+        ModuleLogger.error(`Error in ${actionType} attribute:`, error);
+        socketManager?.send({
+          type: resultType,
+          requestId: data.requestId,
+          success: false,
+          error: errorText(error)
         });
       }
-
-      socketManager?.send({
-        type: "increase-result",
-        requestId: data.requestId,
-        results,
-        success: true
-      });
-    } catch (error) {
-      ModuleLogger.error(`Error increasing attribute:`, error);
-      socketManager?.send({
-        type: "increase-result",
-        requestId: data.requestId,
-        success: false,
-        error: (error as Error).message
-      });
     }
-  }
-});
+  });
+}
 
-// Handle entity update
 router.addRoute({
   actionType: "update",
+  writesDocuments: { operation: "update", uuidFields: ["uuid"], allowsSelected: true, dataField: "data" },
   handler: async (data, context) => {
     const socketManager = context?.socketManager;
     ModuleLogger.info(`Received update entity request for UUID: ${data.uuid}`);
@@ -487,48 +576,36 @@ router.addRoute({
 
       let entities = [];
       if (data.uuid) {
-        entities.push(await fromUuid(data.uuid));
+        const entity = await fromUuid(data.uuid);
+        if (entity) entities.push(entity);
       } else if (data.selected) {
         const controlledTokens = canvas?.tokens?.controlled;
         if (controlledTokens) {
           for (let token of controlledTokens) {
-            if (data.actor) {
-              entities.push(token.actor);
-            } else {
-              entities.push(token.document);
-            }
+            // A token can have no actor.
+            const entity = data.actor ? token.actor : token.document;
+            if (entity) entities.push(entity);
           }
         }
       }
 
       if (entities.length === 0) {
-        throw new Error(`Entity not found: ${data.uuid}`);
+        throw new Error(data.uuid ? `Entity not found: ${data.uuid}` : "No selected token found");
       }
 
       for (const entity of entities) {
-        if ((entity as any)?.documentName === "Macro") {
-          if (!game.settings.get(moduleId, SETTINGS.ALLOW_MACRO_WRITE)) {
-            socketManager?.send({
-              type: "update-result",
-              requestId: data.requestId,
-              error: "Macro editing is disabled in REST API module settings. A GM must enable 'Allow Macro Creation/Editing' to allow this."
-            });
-            return;
-          }
-          if (lacksScope(data._scopes, "macro:write")) {
-            socketManager?.send({
-              type: "update-result",
-              requestId: data.requestId,
-              error: "macro:write scope is required to update macros"
-            });
-            return;
-          }
-        }
+        assertDocumentWriteAllowed(entity, data, "update");
+        assertScriptBehaviorWriteAllowed(entity, data.data, data);
       }
 
       if (user) {
         for (const entity of entities) {
-          assertWritePermission(entity, user, "update");
+          assertWritePermission(entity, user, "update", { action: "update", data: data.data });
+        }
+        if (!user.isGM) {
+          for (const entity of entities) {
+            assertNoGMOnlyTopLevelKeys(data.data, user, "update", entity);
+          }
         }
       }
 
@@ -545,7 +622,7 @@ router.addRoute({
         type: "update-result",
         requestId: data.requestId,
         uuid: data.uuid,
-        entity: updatedEntities.map(e => e?.toObject())
+        entity: updatedEntities.map(e => user && !user.isGM ? readEntityFor(e, user) : e?.toObject())
       });
     } catch (error) {
       ModuleLogger.error(`Error updating entity:`, error);
@@ -553,16 +630,16 @@ router.addRoute({
         type: "update-result",
         requestId: data.requestId,
         uuid: data.uuid,
-        error: (error as Error).message,
+        error: errorText(error),
         message: "Failed to update entity"
       });
     }
   }
 });
 
-// Handle entity deletion
 router.addRoute({
   actionType: "delete",
+  writesDocuments: { operation: "delete", uuidFields: ["uuid"], allowsSelected: true },
   handler: async (data, context) => {
     const socketManager = context?.socketManager;
     ModuleLogger.info(`Received delete entity request for UUID: ${data.uuid}`);
@@ -573,48 +650,30 @@ router.addRoute({
 
       let entities = [];
       if (data.uuid) {
-        entities.push(await fromUuid(data.uuid));
+        const entity = await fromUuid(data.uuid);
+        if (entity) entities.push(entity);
       } else if (data.selected) {
         const controlledTokens = canvas?.tokens?.controlled;
         if (controlledTokens) {
           for (let token of controlledTokens) {
-            if (data.actor) {
-              entities.push(token.actor);
-            } else {
-              entities.push(token.document);
-            }
+            // A token can have no actor.
+            const entity = data.actor ? token.actor : token.document;
+            if (entity) entities.push(entity);
           }
         }
       }
 
-      if (!entities || entities.length === 0) {
-        throw new Error(`Entity not found: ${data.uuid}`);
+      if (entities.length === 0) {
+        throw new Error(data.uuid ? `Entity not found: ${data.uuid}` : "No selected token found");
       }
 
       for (const entity of entities) {
-        if ((entity as any)?.documentName === "Macro") {
-          if (!game.settings.get(moduleId, SETTINGS.ALLOW_MACRO_WRITE)) {
-            socketManager?.send({
-              type: "delete-result",
-              requestId: data.requestId,
-              error: "Macro deletion is disabled in REST API module settings. A GM must enable 'Allow Macro Creation/Editing' to allow this."
-            });
-            return;
-          }
-          if (lacksScope(data._scopes, "macro:write")) {
-            socketManager?.send({
-              type: "delete-result",
-              requestId: data.requestId,
-              error: "macro:write scope is required to delete macros"
-            });
-            return;
-          }
-        }
+        assertDocumentWriteAllowed(entity, data, "delete");
       }
 
       if (user) {
         for (const entity of entities) {
-          assertWritePermission(entity, user, "delete");
+          assertWritePermission(entity, user, "delete", { action: "delete" });
         }
       }
 
@@ -634,14 +693,42 @@ router.addRoute({
         type: "delete-result",
         requestId: data.requestId,
         uuid: data.uuid,
-        error: (error as Error).message,
+        error: errorText(error),
         message: "Failed to delete entity"
       });
     }
   }
 });
 
-// Handle kill request (mark token/actor as defeated)
+// v14 removed TokenDocument#toggleActiveEffect, so the token path is a fallback.
+async function applyDeadEffect(actor: any, token: any, deadEffect: any): Promise<boolean> {
+  try {
+    if (typeof actor?.toggleStatusEffect === "function") {
+      await actor.toggleStatusEffect(deadEffect.id, { active: true, overlay: true });
+      return true;
+    }
+    if (typeof token?.toggleActiveEffect === "function") {
+      await token.toggleActiveEffect(deadEffect);
+      return true;
+    }
+  } catch (err) {
+    ModuleLogger.warn(`Could not apply status effect: ${err}`);
+  }
+  return false;
+}
+
+// The adapter names the hp location. The rest are fallbacks for systems without one.
+async function zeroActorHp(actor: any): Promise<void> {
+  const adapterPath = getSystemAdapter()?.ACTOR_HP_ATTRIBUTE ?? "system.attributes.hp";
+  const candidates = [adapterPath, "system.attributes.hp", "system.health", "system.hp", "data.attributes.hp"];
+  for (const path of candidates) {
+    if (foundry.utils.hasProperty(actor, path)) {
+      await actor.update({ [`${path}.value`]: 0 });
+      return;
+    }
+  }
+}
+
 router.addRoute({
   actionType: "kill",
   handler: async (data, context) => {
@@ -707,43 +794,31 @@ router.addRoute({
           }
 
           try {
-            if (foundry.utils.hasProperty(actor, "system.attributes.hp")) {
-              await actor.update({ "system.attributes.hp.value": 0 });
-            }
-            else if (foundry.utils.hasProperty(actor, "system.health")) {
-              await actor.update({ "system.health.value": 0 });
-            }
-            else if (foundry.utils.hasProperty(actor, "system.hp")) {
-              await actor.update({ "system.hp.value": 0 });
-            }
-            else if (foundry.utils.hasProperty(actor, "data.attributes.hp")) {
-              await actor.update({ "data.attributes.hp.value": 0 });
-            }
+            await zeroActorHp(actor);
             ModuleLogger.info(`Set actor HP to 0`);
           } catch (err) {
             ModuleLogger.warn(`Could not set HP to 0: ${err}`);
           }
 
-          try {
-            const effects = CONFIG.statusEffects;
-            // v14 changed CONFIG.statusEffects from Array to Object keyed by ID
-            const effectList: any[] = Array.isArray(effects) ? effects : Object.values(effects ?? {});
-            const deadEffect = effectList.find(e =>
-              e.id === "dead" || e.id === "unconscious" || e.id === "defeated"
-            );
+          const effects = CONFIG.statusEffects;
+          // v14 changed CONFIG.statusEffects from Array to Object keyed by id.
+          const effectList: any[] = Array.isArray(effects) ? effects : Object.values(effects ?? {});
+          const deadEffect = effectList.find(e =>
+            e.id === "dead" || e.id === "unconscious" || e.id === "defeated"
+          );
 
-            if (deadEffect) {
-              await (token as any).toggleActiveEffect(deadEffect);
-              ModuleLogger.info(`Added ${deadEffect.id} status effect to token`);
-            } else {
-              ModuleLogger.warn(`No dead status effect found`);
-            }
-          } catch (err) {
-            ModuleLogger.warn(`Could not apply status effect: ${err}`);
+          let effectApplied = false;
+          if (deadEffect) {
+            effectApplied = await applyDeadEffect(actor, token, deadEffect);
+            if (effectApplied) ModuleLogger.info(`Added ${deadEffect.id} status effect to token`);
+          } else {
+            ModuleLogger.warn(`No dead status effect found`);
           }
 
           success = true;
-          message = "Token marked as defeated, HP set to 0, and dead effect applied";
+          message = effectApplied
+            ? "Token marked as defeated, HP set to 0, and dead effect applied"
+            : "Token marked as defeated and HP set to 0";
         } else if (entity.documentName === "Actor") {
           const actor = entity;
           let tokensUpdated = 0;
@@ -751,21 +826,17 @@ router.addRoute({
           const scenes = game.scenes;
           if (scenes?.viewed) {
             const tokens = scenes.viewed.tokens.filter(t => t.actor?.id === actor.id);
+            const effects = CONFIG.statusEffects;
+            const effectList: any[] = Array.isArray(effects) ? effects : Object.values(effects ?? {});
+            const deadEffect = effectList.find(e =>
+              e.id === "dead" || e.id === "unconscious" || e.id === "defeated"
+            );
 
-            for (const token of tokens) {
-              try {
-                const effects = CONFIG.statusEffects;
-                const effectList: any[] = Array.isArray(effects) ? effects : Object.values(effects ?? {});
-                const deadEffect = effectList.find(e =>
-                  e.id === "dead" || e.id === "unconscious" || e.id === "defeated"
-                );
-
-                if (deadEffect) {
-                  await (token as any).toggleActiveEffect(deadEffect);
+            if (deadEffect) {
+              for (const token of tokens) {
+                if (await applyDeadEffect((token as any).actor ?? actor, token, deadEffect)) {
                   tokensUpdated++;
                 }
-              } catch (err) {
-                ModuleLogger.warn(`Could not apply status effect to token: ${err}`);
               }
             }
           }
@@ -781,18 +852,7 @@ router.addRoute({
           }
 
           try {
-            if (foundry.utils.hasProperty(actor, "system.attributes.hp")) {
-              await actor.update({ "system.attributes.hp.value": 0 });
-            }
-            else if (foundry.utils.hasProperty(actor, "system.health")) {
-              await actor.update({ "system.health.value": 0 });
-            }
-            else if (foundry.utils.hasProperty(actor, "system.hp")) {
-              await actor.update({ "system.hp.value": 0 });
-            }
-            else if (foundry.utils.hasProperty(actor, "data.attributes.hp")) {
-              await actor.update({ "data.attributes.hp.value": 0 });
-            }
+            await zeroActorHp(actor);
             ModuleLogger.info(`Set actor HP to 0`);
           } catch (err) {
             ModuleLogger.warn(`Could not set HP to 0: ${err}`);
@@ -822,13 +882,12 @@ router.addRoute({
         type: "kill-result",
         requestId: data.requestId,
         success: false,
-        error: (error as Error).message
+        error: errorText(error)
       });
     }
   }
 });
 
-// Handle give item request
 router.addRoute({
   actionType: "give",
   handler: async (data, context) => {
@@ -844,6 +903,10 @@ router.addRoute({
       }
       if (!data.itemUuid && !data.itemName) {
         throw new Error("Item UUID or Item Name is required");
+      }
+      const amountToGive = data.quantity ?? 1;
+      if (!Number.isInteger(amountToGive) || amountToGive < 1) {
+        throw new Error("quantity must be a positive whole number");
       }
 
       let fromEntity: any | null = null;
@@ -873,83 +936,83 @@ router.addRoute({
       let itemEntity: any | null = null;
       let itemData: any | null = null;
 
-      if (data.itemUuid) {
+      if (!fromEntity) {
+        itemEntity = await resolveSourceItem(data, user);
+      } else if (data.itemUuid) {
         itemEntity = await fromUuid(data.itemUuid);
-        if (itemEntity) {
-          itemData = itemEntity.toObject();
-        }
-      } else if (data.itemName) {
-        if (fromEntity) {
-          itemEntity = fromEntity.items.find((i: any) => i.name.toLowerCase() === data.itemName.toLowerCase());
-          if (itemEntity) {
-            itemData = itemEntity.toObject();
-          }
-        } else {
-          // Global item search using the native search index
-          if (!searchIndex.isReady) searchIndex.build();
-          const searchResults = await searchIndex.search(data.itemName, {
-            limit: 20,
-            filters: { documentType: "Item" }
-          });
-          const match = searchResults[0];
-          if (match) {
-            const foundItem = await fromUuid(match.entry.uuid);
-            if (foundItem) {
-              itemData = (foundItem as any).toObject();
-            }
-          }
-        }
+      } else {
+        itemEntity = fromEntity.items.find((i: any) => i.name.toLowerCase() === data.itemName.toLowerCase());
       }
+      if (itemEntity) itemData = itemEntity.toObject();
 
       if (!itemData) throw new Error(`Item not found: ${data.itemUuid || data.itemName}`);
 
-      // This check is only valid if we found an item via UUID or on an actor.
       if (itemEntity && itemEntity.documentName !== "Item") {
         throw new Error(`Entity must be an Item, got ${itemEntity.documentName}`);
       }
 
-      // This check is only valid if we found the item on a specific actor.
-      if (itemEntity && fromEntity && itemEntity.parent?.id !== fromEntity.id) {
+      // The uuid, not the id: an unlinked token actor has the id of its base actor.
+      if (itemEntity && fromEntity && itemEntity.parent?.uuid !== fromEntity.uuid) {
         throw new Error(`Item ${data.itemUuid || data.itemName} does not belong to source actor ${data.fromUuid}`);
       }
 
-      const amountToGive = data.quantity || 1;
+      // A null path means the type never stacks (spell, feature), so each give
+      // creates a new copy.
+      const quantityPath = itemQuantityPath(itemData);
 
-      // Check if a stackable item with the same name already exists on the target actor
-      const existingItem = (toEntity as any).items.find((i: any) => i.name === itemData.name);
-      const isStackable = existingItem && foundry.utils.hasProperty(existingItem.system, 'quantity');
-
-      // If a source actor is defined, handle removing/updating the item from them first.
-      if (itemEntity && fromEntity) {
-        const sourceQuantity = foundry.utils.getProperty(itemEntity, 'system.quantity');
-        if (typeof sourceQuantity === 'number' && amountToGive < sourceQuantity) {
-            await itemEntity.update({ "system.quantity": sourceQuantity - amountToGive });
-        } else {
-            // If giving the whole stack, or it's not a stackable item, delete it.
-            await itemEntity.delete();
-        }
+      const moveFromSource = Boolean(itemEntity && fromEntity);
+      const sourceValue = moveFromSource && quantityPath
+        ? foundry.utils.getProperty(itemEntity, quantityPath)
+        : null;
+      const sourceQuantity = typeof sourceValue === 'number' ? sourceValue : null;
+      if (sourceQuantity !== null && amountToGive > sourceQuantity) {
+        throw new Error(`quantity ${amountToGive} is more than the source has (${sourceQuantity})`);
       }
+
+      // The source item itself never counts as the target stack, so a give to the
+      // same actor cannot add to the stack that it then deletes.
+      const existingItem = quantityPath
+        ? (toEntity as any).items.find((i: any) =>
+            i.name === itemData.name && i.type === itemData.type && i.uuid !== itemEntity?.uuid)
+        : null;
 
       let newItemId;
       let finalQuantity;
-      // Now, add the item to the target actor.
-      if (isStackable) {
-        const newQuantity = existingItem.system.quantity + amountToGive;
-        await existingItem.update({ 'system.quantity': newQuantity });
+      let undoTarget: () => Promise<unknown>;
+      if (existingItem && quantityPath) {
+        const current = foundry.utils.getProperty(existingItem, quantityPath);
+        const newQuantity = (typeof current === 'number' ? current : 1) + amountToGive;
+        await existingItem.update({ [quantityPath]: newQuantity });
         newItemId = existingItem.id;
         finalQuantity = newQuantity;
+        undoTarget = () => existingItem.update({ [quantityPath]: current });
       } else {
-        // If the item doesn't exist on the target or isn't stackable, create a new one.
         delete itemData._id;
-        if (foundry.utils.hasProperty(itemData, 'system.quantity')) {
-            itemData.system.quantity = amountToGive;
-        } else if (itemData.system) { // Handle items that might not have quantity by default
-            itemData.system.quantity = amountToGive;
-        }
-        finalQuantity = amountToGive;
+        if (quantityPath) foundry.utils.setProperty(itemData, quantityPath, amountToGive);
+        finalQuantity = quantityPath ? amountToGive : 1;
 
         const newItems = await (toEntity as any).createEmbeddedDocuments("Item", [itemData]);
-        newItemId = newItems[0].id;
+        const createdId = newItems[0].id;
+        newItemId = createdId;
+        undoTarget = () => (toEntity as any).deleteEmbeddedDocuments("Item", [createdId]);
+      }
+
+      if (moveFromSource) {
+        try {
+          if (quantityPath && sourceQuantity !== null && amountToGive < sourceQuantity) {
+            await itemEntity.update({ [quantityPath]: sourceQuantity - amountToGive });
+          } else {
+            // The whole stack, or a type that never stacks.
+            await itemEntity.delete();
+          }
+        } catch (sourceError) {
+          try {
+            await undoTarget();
+          } catch (undoError) {
+            ModuleLogger.error(`Could not undo the give on the target:`, undoError);
+          }
+          throw sourceError;
+        }
       }
 
       socketManager?.send({
@@ -974,13 +1037,12 @@ router.addRoute({
         quantity: data.quantity,
         itemUuid: data.itemUuid || "",
         success: false,
-        error: (error as Error).message
+        error: errorText(error)
       });
     }
   }
 });
 
-// Handle remove item request
 router.addRoute({
     actionType: "remove",
     handler: async (data, context) => {
@@ -996,6 +1058,11 @@ router.addRoute({
             }
             if (!data.itemUuid && !data.itemName) {
                 throw new Error("Item UUID or Item Name is required");
+            }
+            // No quantity, or 0, removes the whole stack.
+            const amountToRemove = data.quantity ?? null;
+            if (amountToRemove !== null && (!Number.isInteger(amountToRemove) || amountToRemove < 0)) {
+                throw new Error("quantity must be a whole number that is not negative. 0 removes the whole stack.");
             }
 
             if (data.selected) {
@@ -1013,20 +1080,28 @@ router.addRoute({
 
             let itemEntity: any | null = null;
             if (data.itemUuid) {
-                itemEntity = await fromUuid(data.itemUuid);
+                // Resolve within the authorized actor, so a caller cannot delete an
+                // item off an actor it has no permission for. A uuid must be the uuid of
+                // an item on this actor: two actors can hold items with the same id.
+                itemEntity = String(data.itemUuid).includes('.')
+                    ? (actor as any).items.find((i: any) => i.uuid === data.itemUuid)
+                    : (actor as any).items.get(data.itemUuid);
             } else if (data.itemName) {
                 itemEntity = (actor as any).items.find((i: any) => i.name.toLowerCase() === data.itemName.toLowerCase());
             }
 
             if (!itemEntity) throw new Error(`Item not found: ${data.itemUuid || data.itemName}`);
 
-            const amountToRemove = data.quantity || null;
-            const currentQuantity = foundry.utils.getProperty(itemEntity, 'system.quantity');
+            // A null path means the type never stacks: delete the whole item.
+            const quantityPath = itemQuantityPath(itemEntity.toObject());
+            const currentQuantity = quantityPath
+                ? foundry.utils.getProperty(itemEntity, quantityPath)
+                : null;
             let finalQuantity = 0;
 
-            if (amountToRemove && typeof currentQuantity === 'number' && currentQuantity > amountToRemove) {
+            if (quantityPath && amountToRemove && typeof currentQuantity === 'number' && currentQuantity > amountToRemove) {
                 finalQuantity = currentQuantity - amountToRemove;
-                await itemEntity.update({ "system.quantity": finalQuantity });
+                await itemEntity.update({ [quantityPath]: finalQuantity });
             } else {
                 await itemEntity.delete();
             }
@@ -1045,7 +1120,7 @@ router.addRoute({
                 type: "remove-result",
                 requestId: data.requestId,
                 success: false,
-                error: (error as Error).message
+                error: errorText(error)
             });
         }
     }

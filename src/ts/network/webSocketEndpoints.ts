@@ -5,20 +5,22 @@ import { WebSocketManager } from "./webSocketManager";
 import { routers } from "./routers/all"
 import { Router } from "./routers/baseRouter";
 import { enableEventChannel, disableEventChannel } from "./eventChannels";
+import { normalizeRelayUrl, relayUrlChangedSincePairing } from "../utils/relayUrl";
+
+// Re-exported for existing import sites. The implementation is in utils/relayUrl.
+export { normalizeRelayUrl, relayUrlChangedSincePairing };
 
 export function initializeWebSocket() {
     const wsRelayUrl = game.settings.get(moduleId, SETTINGS.WS_RELAY_URL) as string;
-    // Connection credentials live in the new storage model:
-    //   - clientId / pairedRelayUrl: world settings (shared across all GMs)
-    //   - connectionToken: client-scope setting (per-browser, per-device,
-    //     never broadcast — the only Foundry storage that hides from players)
+    // clientId and pairedRelayUrl are world settings, shared by every GM. The token
+    // and its pin are client scope: per-browser, never broadcast, no other writer.
     const clientId = (game.settings.get(moduleId, SETTINGS.CLIENT_ID) as string) || "";
     const pairedUrl = (game.settings.get(moduleId, SETTINGS.PAIRED_RELAY_URL) as string) || "";
     const token = (game.settings.get(moduleId, SETTINGS.CONNECTION_TOKEN) as string) || "";
     const module = game.modules.get(moduleId) as FoundryRestApi;
 
     if (!wsRelayUrl) {
-      ModuleLogger.error(`WebSocket relay URL is empty. Please configure it in module settings.`);
+      ModuleLogger.error(`The relay URL is empty. Set it in the REST API Connection menu.`);
       return;
     }
 
@@ -28,21 +30,33 @@ export function initializeWebSocket() {
     }
 
     if (!token) {
-      // World is paired but THIS browser doesn't have a token. The init
-      // wizard in module.ts handles the prompting/active-probe logic;
-      // we just return silently here so a non-paired browser doesn't
-      // attempt to connect with an empty token.
-      ModuleLogger.warn(`This browser is not paired. The Connection menu will prompt to pair.`);
+      // The world is paired but this browser is not. module.ts runs the pairing
+      // wizard. Never connect with an empty token.
+      ModuleLogger.warn(`This browser is not paired. The Connection menu prompts to pair.`);
+      return;
+    }
+
+    // The token goes only to the client-scope pinned URL: an Assistant GM can write
+    // the world-scope URL and collect the token. A pinless pairing adopts the world value once.
+    let pinnedUrl = (game.settings.get(moduleId, SETTINGS.TOKEN_RELAY_URL) as string) || "";
+    if (!pinnedUrl && pairedUrl) {
+      pinnedUrl = pairedUrl;
+      void game.settings.set(moduleId, SETTINGS.TOKEN_RELAY_URL, pinnedUrl);
+      ModuleLogger.info(`Pinned the stored token to ${pinnedUrl} for this browser.`);
+    }
+
+    if (!pinnedUrl || relayUrlChangedSincePairing(pinnedUrl, wsRelayUrl)) {
+      ModuleLogger.warn(`This browser paired with ${pinnedUrl || "(no relay)"}, and the current relay URL is ${wsRelayUrl}. The module keeps the token and does not connect.`);
+      ui.notifications?.warn("REST API: The relay URL does not match the relay this browser paired with. The module keeps the token and does not connect. Re-pair, or restore the previous URL.");
       return;
     }
 
     ModuleLogger.info(`Initializing WebSocket with relay: ${wsRelayUrl}`);
 
     try {
-        // Create and connect the WebSocket manager - only if it doesn't exist already
         if (!module.socketManager) {
-            module.socketManager = WebSocketManager.getInstance(wsRelayUrl, token, clientId, pairedUrl);
-            // Only attempt to connect if we got a valid instance (meaning this GM is the primary GM)
+            module.socketManager = WebSocketManager.getInstance(wsRelayUrl, token, clientId);
+            // getInstance returns an instance only for a full GM.
             if (module.socketManager) {
                 module.socketManager.connect();
             }
@@ -50,21 +64,18 @@ export function initializeWebSocket() {
             ModuleLogger.info(`WebSocket manager already exists, not creating a new one`);
         }
 
-        // If we don't have a valid socket manager, exit early
         if (!module.socketManager) {
             ModuleLogger.warn(`No WebSocket manager available, skipping message handler setup`);
             return;
         }
 
-        // Register message handlers using routers
         const socketManager = module.socketManager;
         routers.forEach((router: Router) => {
             router.reflect(socketManager);
         });
 
-        // Handle on-demand event channel activation from the relay.
-        // The relay sends this message when SSE/WS subscriber counts change.
-        socketManager.onMessageType("event-subscription-update", (data: any) => {
+        // The relay sends this when the subscriber count for a channel changes.
+        socketManager.reserveMessageType("event-subscription-update", (data: any) => {
             const { channel, count } = data ?? {};
             if (typeof channel !== "string") return;
             if (count > 0) {

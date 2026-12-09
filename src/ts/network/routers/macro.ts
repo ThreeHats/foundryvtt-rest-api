@@ -1,6 +1,9 @@
 import { Router } from "./baseRouter";
 import { ModuleLogger } from "../../utils/logger";
-import { resolveRequestUser, hasPermission, assertWritePermission } from "../../utils/permissions";
+import { resolveRequestUser, hasPermission, assertWritePermission, assertGM } from "../../utils/permissions";
+import { escapeHtml } from "../../utils/html";
+import { jsonSafeResult } from "../../utils/serialization";
+import { moduleNoticeFlags } from "../../utils/moduleNotify";
 import { moduleId, SETTINGS } from "../../constants";
 
 export const router = new Router("macroRouter");
@@ -20,7 +23,7 @@ router.addRoute({
           uuid: macro.uuid,
           id: macro.id,
           name: macro.name,
-          type: (macro as any).type || (macro as any).data?.type || "unknown",
+          type: (macro as any).type || "unknown",
           author: (macro as any).author?.name || "unknown",
           command: (macro as any).command || "",
           img: (macro as any).img,
@@ -29,7 +32,6 @@ router.addRoute({
         };
       }) || [];
 
-      // Filter by permission if userId provided
       if (user) {
         macros = macros.filter(macroData => {
           const macro = game.macros?.get(macroData.id);
@@ -64,10 +66,9 @@ router.addRoute({
       const { user, shouldReturn } = resolveRequestUser(data, socketManager, "macro-execute-result");
       if (shouldReturn) return;
 
-      // Module-level gate — GM must explicitly enable macro-execute.
       const allowMacroExecute = !!game.settings.get(moduleId, SETTINGS.ALLOW_MACRO_EXECUTE);
       if (!allowMacroExecute) {
-        throw new Error("macro-execute is disabled in REST API module settings. A GM must enable it to allow macro execution.");
+        throw new Error("macro-execute is disabled in the REST API module settings. A GM must enable it before the API can run a macro.");
       }
 
       if (!data.uuid) {
@@ -76,7 +77,7 @@ router.addRoute({
 
       const macro = await fromUuid(data.uuid) as Macro;
       if (!macro) {
-        throw new Error(`Macro not found with UUID: ${data.uuid}`);
+        throw new Error(`Macro not found: ${data.uuid}`);
       }
 
       if (!(macro instanceof CONFIG.Macro.documentClass)) {
@@ -84,11 +85,14 @@ router.addRoute({
       }
 
       if (user) {
+        // Each macro runs on the GM client: a script runs as the GM, and a chat macro
+        // can start a script with /macro. Thus OWNER on the macro is not sufficient.
+        assertGM(user, "execute macros");
         assertWritePermission(macro, user, "execute");
       }
 
       if (!macro.canExecute) {
-        throw new Error(`Macro '${macro.name}' cannot be executed by the current user`);
+        throw new Error(`The current user cannot execute the macro '${macro.name}'`);
       }
 
       const args = data.args || {};
@@ -105,18 +109,18 @@ router.addRoute({
         requestId: data.requestId,
         uuid: data.uuid,
         success: true,
-        result: typeof result === 'object' ? result : { value: result }
+        ...jsonSafeResult(typeof result === 'object' ? result : { value: result })
       });
 
-      // In-Foundry GM whisper — relay handles Discord/email separately.
-      // Toggle via "Notify on Macro Execute" module setting (default: on).
+      // Local GM whisper only. The relay sends Discord and email itself.
       try {
         if (!!game.settings.get(moduleId, SETTINGS.NOTIFY_ON_MACRO_EXECUTE)) {
           const gmIds = (game.users?.filter((u: any) => u.isGM && u.active) ?? []).map((u: any) => u.id);
-          ChatMessage.create({
+          await ChatMessage.create({
             whisper: gmIds,
             speaker: { alias: "REST API Module" } as any,
-            content: `<b>⚠ REST API macro-execute:</b> <code>${(macro.name || "").replace(/</g, "&lt;")}</code> (${data.uuid})`
+            content: `<b>⚠ REST API macro-execute:</b> <code>${escapeHtml(macro.name || "")}</code> (${escapeHtml(data.uuid)})`,
+            flags: moduleNoticeFlags("macro-execute"),
           });
         }
       } catch (notifyErr) {

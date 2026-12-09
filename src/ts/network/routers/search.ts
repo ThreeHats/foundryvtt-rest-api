@@ -1,10 +1,55 @@
 import { Router } from "./baseRouter";
 import { ModuleLogger } from "../../utils/logger";
-import { parseFilterString } from "../../utils/search";
+import {
+  parseFilterString,
+  readPlayerFilters,
+  hasPlayerFilter,
+  passesPlayerFiltersWith,
+  type PlayerFilterUser,
+  type SearchEntry
+} from "../../utils/search";
 import { searchIndex } from "../../utils/searchIndex";
 import { resolveRequestUser, hasPermission, resolveUser } from "../../utils/permissions";
+import { resolveLimit } from "../../utils/values";
 
 export const router = new Router("searchRouter");
+
+/** The users who are not a GM, each one with the fields that the player filters read. */
+function playerFilterUsers(): { fields: PlayerFilterUser[]; byId: Map<string, User> } {
+  const users: any[] = (game.users as any)?.contents ?? [];
+  const byId = new Map<string, User>();
+  const fields: PlayerFilterUser[] = [];
+  for (const user of users) {
+    if (user.isGM === true) continue;
+    byId.set(user.id, user);
+    fields.push({ id: user.id, isGM: false, active: user.active === true, characterId: user.character?.id ?? null });
+  }
+  return { fields, byId };
+}
+
+/** The document of a world collection for an index entry. Null for a compendium entry and for an embedded document. */
+function worldDocument(entry: SearchEntry): any {
+  if (entry.resultType !== "WorldEntity" || entry.pack) return null;
+  return (game as any).collections?.get(entry.documentType)?.get(entry.id) ?? null;
+}
+
+/**
+ * False when the user cannot see the entry. A world entry needs LIMITED
+ * permission on its document. A compendium entry needs LIMITED permission on
+ * its pack, which is the permission of each document in the pack. This function
+ * makes no database read, thus it can run for each entry before the limit.
+ */
+function canSeeEntry(entry: SearchEntry, user: User): boolean {
+  if (entry.pack) {
+    const pack: any = game.packs?.get(entry.pack);
+    if (!pack) return false;
+    return user.isGM || pack.getUserLevel(user) >= 1;
+  }
+  let doc = worldDocument(entry);
+  // An embedded document, such as the item of an actor, is not in a world collection.
+  if (doc?.uuid !== entry.uuid) doc = (globalThis as any).fromUuidSync?.(entry.uuid) ?? null;
+  return hasPermission(doc, user, "LIMITED");
+}
 
 router.addRoute({
   actionType: "search",
@@ -26,46 +71,73 @@ router.addRoute({
 
       const excludeCompendiums = data.excludeCompendiums === true || data.excludeCompendiums === "true";
       const minified = data.minified === true || data.minified === "true";
-      const limit = Math.min(parseInt(data.limit) || 200, 500);
+      const limit = resolveLimit(data.limit, 200, 500);
+
+      let ownerUser: User | null = null;
+      if (data.ownedByUserId) {
+        ownerUser = resolveUser(data.ownedByUserId);
+        // With no owner, the filter would give each document.
+        if (!ownerUser) throw new Error(`User not found: ${data.ownedByUserId}`);
+      }
+
+      // `exclude` runs before the cut at `limit`, and it only removes entries.
+      // A document that the request user cannot see gets no place in the limit.
+      const playerFilters = readPlayerFilters(data);
+      const filterOn = hasPlayerFilter(playerFilters);
+      let exclude: ((entry: SearchEntry) => boolean) | undefined;
+      if (user || filterOn) {
+        const players = filterOn ? playerFilterUsers() : null;
+        exclude = (entry) => {
+          try {
+            if (user && !canSeeEntry(entry, user)) return true;
+            if (!players) return false;
+            const doc = worldDocument(entry);
+            if (!doc) return true;
+            const target = { documentType: entry.documentType, id: entry.id, isCompendium: false };
+            return !passesPlayerFiltersWith(target, players.fields, playerFilters,
+              player => hasPermission(doc, players.byId.get(player.id) as User, "OWNER"));
+          } catch {
+            return true;
+          }
+        };
+      }
 
       const rawResults = await searchIndex.search(data.query, {
         limit,
         excludeCompendiums,
-        filters
+        filters,
+        ...(exclude ? { exclude } : {})
       });
 
-      // Resolve permissions in parallel — sequential awaits on fromUuid caused
-      // timeouts when results included many compendium entries (each needing
-      // an IndexedDB read). Promise.all keeps the same behaviour but fast.
+      // Parallel: sequential fromUuid awaits timed out on result sets full of
+      // compendium entries, each of which costs an IndexedDB read.
       const resolved = await Promise.all(
         rawResults.map(async ({ entry, formattedMatch }) => {
           let include = true;
           let limited = false;
-          if (user) {
+          // Fail closed: anything that will not resolve and verify is dropped. With
+          // no userId there is no per-user filter, the relay gates by scope instead.
+          if (user || ownerUser) {
             try {
               const doc = await fromUuid(entry.uuid);
-              if (doc) {
-                if (hasPermission(doc, user, "OBSERVER")) {
-                  // full access
-                } else if (hasPermission(doc, user, "LIMITED")) {
-                  limited = true;
-                } else {
-                  include = false;
-                }
+              if (!doc) {
+                include = false;
+              } else if (!user || hasPermission(doc, user, "OBSERVER")) {
+                // OBSERVER or better: keep the whole entry.
+              } else if (hasPermission(doc, user, "LIMITED")) {
+                limited = true;
+              } else {
+                include = false;
               }
+              if (include && ownerUser && !hasPermission(doc, ownerUser, "OWNER")) include = false;
             } catch {
-              // If resolution fails, include the result as-is
+              // Unresolvable, so unverifiable.
+              include = false;
             }
           }
           return { entry, formattedMatch, include, limited };
         })
       );
-
-      // Filter by owner if ownedByUserId is specified (e.g. bot requesting actors for a specific player)
-      let ownerUser: any = null;
-      if (data.ownedByUserId) {
-        ownerUser = resolveUser(data.ownedByUserId);
-      }
 
       const mappedResults: any[] = [];
       const seenUUIDs = new Set<string>();
@@ -74,15 +146,6 @@ router.addRoute({
         if (!include) continue;
         if (entry.uuid && seenUUIDs.has(entry.uuid)) continue;
         if (entry.uuid) seenUUIDs.add(entry.uuid);
-
-        if (ownerUser) {
-          try {
-            const doc = await fromUuid(entry.uuid);
-            if (!doc || !hasPermission(doc, ownerUser, "OWNER")) continue;
-          } catch {
-            continue;
-          }
-        }
 
         if (minified || limited) {
           mappedResults.push({

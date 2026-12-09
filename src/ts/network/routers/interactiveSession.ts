@@ -1,7 +1,7 @@
 import { Router } from "./baseRouter";
 import { ModuleLogger } from "../../utils/logger";
-import { resolveRequestUser, hasPermission } from "../../utils/permissions";
-import { startSession, handleInput, endSession } from "../streaming/interactiveSession";
+import { resolveUser, hasPermission } from "../../utils/permissions";
+import { startSession, handleInput, endSession, hasSession } from "../streaming/interactiveSession";
 
 export const router = new Router("interactiveSessionRouter");
 
@@ -14,29 +14,33 @@ router.addRoute({
         ModuleLogger.info(`Received interactive session start for UUID: ${data.uuid}, sessionId: ${sessionId}`);
 
         try {
-            const { user, shouldReturn } = resolveRequestUser(data, socketManager, "interactive-session-error");
-            if (shouldReturn) return;
+            const user = data.userId ? resolveUser(data.userId) : null;
+            if (data.userId && !user) {
+                // The relay finds the session by sessionId and ends it only for fatal true.
+                socketManager?.send({
+                    type: "interactive-session-error",
+                    sessionId,
+                    error: `User not found: ${data.userId}`,
+                    fatal: true,
+                });
+                return;
+            }
 
             let actor: Actor | null = null;
             if (data.uuid) {
                 actor = await fromUuid(data.uuid) as Actor;
-            } else if (data.selected) {
+            } else if (data.selected && (!user || user.isGM)) {
+                // The selection is the selection of the GM, thus a player cannot use it.
                 const controlledTokens = canvas?.tokens?.controlled;
                 if (controlledTokens && controlledTokens.length > 0) {
                     actor = data.actor ? controlledTokens[0].actor : controlledTokens[0].document as any;
                 }
             }
 
-            if (user && actor) {
-                if (!hasPermission(actor, user, "OBSERVER")) {
-                    socketManager?.send({
-                        type: "interactive-session-error",
-                        sessionId,
-                        error: `User '${user.name}' does not have permission to view this sheet`,
-                        fatal: true,
-                    });
-                    return;
-                }
+            // The input goes into the GM sheet, thus a player needs OWNER. The
+            // 'not found' reply does not show that a hidden actor exists.
+            if (user && !user.isGM && actor && !hasPermission(actor, user, "OWNER")) {
+                actor = null;
             }
 
             if (!actor) {
@@ -99,8 +103,15 @@ router.addRoute({
             const frame = await handleInput(sessionId, data);
 
             if (!frame) {
-                // Session doesn't exist — send a non-fatal warning, not a session error
                 ModuleLogger.warn(`Interactive input for unknown/inactive session: ${sessionId}`);
+                // A session that prepares can take input later, thus only an unknown session is fatal.
+                const known = hasSession(sessionId);
+                socketManager?.send({
+                    type: "interactive-session-error",
+                    sessionId,
+                    error: known ? "The interactive session is not ready for input" : "Interactive session not found",
+                    fatal: !known,
+                });
                 return;
             }
 
@@ -115,8 +126,13 @@ router.addRoute({
             });
         } catch (error) {
             ModuleLogger.error(`Error handling interactive input:`, error);
-            // Don't send interactive-session-error for transient input failures —
-            // that would kill the session on the relay side
+            // Not fatal: the relay keeps the session open and reports the error.
+            socketManager?.send({
+                type: "interactive-session-error",
+                sessionId,
+                error: (error as Error).message || "Failed to capture a frame for this input",
+                fatal: false,
+            });
         }
     }
 });

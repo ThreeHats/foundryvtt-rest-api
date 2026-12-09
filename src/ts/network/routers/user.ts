@@ -1,12 +1,9 @@
 import { Router } from "./baseRouter";
 import { ModuleLogger } from "../../utils/logger";
-import { resolveRequestUser, assertGM } from "../../utils/permissions";
+import { resolveRequestUser, assertGM, assertDocumentWriteAllowed } from "../../utils/permissions";
 
 export const router = new Router("userRouter");
 
-/**
- * Resolve a user target from request data by id or name.
- */
 function resolveUserTarget(data: any): any | null {
     if (data.id) {
         return game.users?.get(data.id) ?? null;
@@ -17,9 +14,44 @@ function resolveUserTarget(data: any): any | null {
     return null;
 }
 
-/**
- * Serialize a user to safe fields (no password/salt).
- */
+const GAMEMASTER_ROLE = 4;
+
+/** The top-level field of an update key such as `permissions.X` or `-=permissions`. */
+function topLevelField(key: string): string {
+    return key.replace(/^(-=|==)/, "").split(".")[0];
+}
+
+/** Foundry applies no limit in the GM browser, thus the role rule of BaseUser runs here. */
+function assertRoleAllowed(user: any, role: unknown, operation: string): void {
+    if (user.role >= GAMEMASTER_ROLE) return;
+    if (!(Number(role) <= user.role)) {
+        throw new Error(`User '${user.name}' has the role ${user.role} and cannot ${operation} a role above ${user.role}`);
+    }
+}
+
+/** The update rules of BaseUser for a GM user below the Gamemaster role. */
+function assertUserUpdateAllowed(user: any, target: any, changes: unknown): void {
+    if (user.role >= GAMEMASTER_ROLE) return;
+    if (changes === null || typeof changes !== "object") return;
+    const entries = Object.entries(changes as Record<string, unknown>)
+        .map(([key, value]) => [topLevelField(key), value] as const);
+
+    const restricted = entries.find(([field]) => field === "permissions" || field === "passwordSalt");
+    if (restricted) {
+        throw new Error(
+            `User '${user.name}' has the role ${user.role}. Only a Gamemaster (role 4) can change '${restricted[0]}'`
+        );
+    }
+    if (target.role === GAMEMASTER_ROLE && entries.some(([field]) => field === "password")) {
+        throw new Error(
+            `User '${user.name}' has the role ${user.role}. Only a Gamemaster (role 4) can change the password of a Gamemaster`
+        );
+    }
+    const role = entries.find(([field]) => field === "role");
+    if (role) assertRoleAllowed(user, role[1], "set");
+}
+
+/** Safe fields only: no password, no salt. */
 function serializeUser(u: any) {
     return {
         id: u.id,
@@ -33,7 +65,6 @@ function serializeUser(u: any) {
     };
 }
 
-// List all users
 router.addRoute({
     actionType: "get-users",
     handler: async (data, context) => {
@@ -67,7 +98,6 @@ router.addRoute({
     }
 });
 
-// Get a single user
 router.addRoute({
     actionType: "get-user",
     handler: async (data, context) => {
@@ -110,9 +140,10 @@ router.addRoute({
     }
 });
 
-// Create a new user
 router.addRoute({
     actionType: "create-user",
+    // A User write needs user:write, the same as a User write through /create.
+    writesDocuments: { operation: "create", documentType: "User" },
     handler: async (data, context) => {
         const socketManager = context?.socketManager;
         ModuleLogger.info(`Received create-user request`);
@@ -124,6 +155,9 @@ router.addRoute({
             if (user) {
                 assertGM(user, "create users");
             }
+            // reflect() runs the same rule from the declaration above. Called
+            // here too, as apply-patch does, for a path that skips reflect.
+            assertDocumentWriteAllowed({ documentName: "User" }, data, "create");
 
             if (!data.name) {
                 throw new Error("User name is required");
@@ -133,11 +167,14 @@ router.addRoute({
                 name: data.name,
                 role: data.role ?? 1,
             };
+            if (user) {
+                assertRoleAllowed(user, createData.role, "create a user with");
+            }
             if (data.password) {
                 createData.password = data.password;
             }
             if (data.character) {
-                // User#character wants a bare Actor _id; accept an "Actor.<id>" uuid too.
+                // User#character needs a bare Actor _id, but callers pass a uuid.
                 const raw = String(data.character);
                 createData.character = raw.includes(".") ? raw.split(".").pop() : raw;
             }
@@ -163,9 +200,9 @@ router.addRoute({
     }
 });
 
-// Update an existing user
 router.addRoute({
     actionType: "update-user",
+    writesDocuments: { operation: "update", documentType: "User" },
     handler: async (data, context) => {
         const socketManager = context?.socketManager;
         ModuleLogger.info(`Received update-user request`);
@@ -177,13 +214,17 @@ router.addRoute({
             if (user) {
                 assertGM(user, "update users");
             }
+            assertDocumentWriteAllowed({ documentName: "User" }, data, "update");
 
             const target = resolveUserTarget(data);
             if (!target) {
                 throw new Error("User not found");
             }
 
-            // Safety: prevent demoting the last GM
+            if (user) {
+                assertUserUpdateAllowed(user, target, data.data);
+            }
+
             if (data.data?.role !== undefined && data.data.role < 4 && target.role === 4) {
                 const gmCount = game.users?.contents.filter(u => u.role === 4).length ?? 0;
                 if (gmCount <= 1) {
@@ -210,9 +251,9 @@ router.addRoute({
     }
 });
 
-// Delete a user
 router.addRoute({
     actionType: "delete-user",
+    writesDocuments: { operation: "delete", documentType: "User" },
     handler: async (data, context) => {
         const socketManager = context?.socketManager;
         ModuleLogger.info(`Received delete-user request`);
@@ -224,18 +265,21 @@ router.addRoute({
             if (user) {
                 assertGM(user, "delete users");
             }
+            assertDocumentWriteAllowed({ documentName: "User" }, data, "delete");
 
             const target = resolveUserTarget(data);
             if (!target) {
                 throw new Error("User not found");
             }
 
-            // Safety: can't delete yourself
+            if (user) {
+                assertRoleAllowed(user, target.role, "delete a user with");
+            }
+
             if (target.id === game.user?.id) {
                 throw new Error("Cannot delete the currently active GM user");
             }
 
-            // Safety: can't delete the last GM
             if (target.role === 4) {
                 const gmCount = game.users?.contents.filter(u => u.role === 4).length ?? 0;
                 if (gmCount <= 1) {

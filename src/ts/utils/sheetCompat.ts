@@ -1,21 +1,15 @@
 /**
- * Version-compatible sheet element helpers.
- * v12: sheet.element is jQuery, DOM at sheet.element[0]
- * v13+: sheet.element is native HTMLElement (ApplicationV2)
+ * Sheet element helpers. In v12 sheet.element is jQuery, thus the DOM node is at
+ * [0]. In v13 and later it is a native HTMLElement (ApplicationV2).
  */
 
-/**
- * Get the DOM element from a sheet, handling v12 jQuery vs v13+ native element.
- */
 export function getSheetElement(sheet: any): HTMLElement | null {
     if (!sheet?.element) return null;
 
-    // v13+: element is already an HTMLElement
     if (sheet.element instanceof HTMLElement) {
         return sheet.element;
     }
 
-    // v12: element is jQuery, get the underlying DOM element
     if (sheet.element[0] instanceof HTMLElement) {
         return sheet.element[0];
     }
@@ -23,18 +17,11 @@ export function getSheetElement(sheet: any): HTMLElement | null {
     return null;
 }
 
-/**
- * Wait for layout to settle.
- * Uses setTimeout instead of requestAnimationFrame because browsers
- * suspend rAF in background tabs — and Foundry often runs in one.
- */
+/** setTimeout, not rAF: browsers suspend rAF in a background tab and Foundry often runs in one. */
 function waitForLayout(): Promise<void> {
     return new Promise<void>(resolve => setTimeout(resolve, 50));
 }
 
-/**
- * Wait for all images within an element to finish loading.
- */
 function waitForImages(el: HTMLElement, timeoutMs = 2000): Promise<void> {
     const imgs = el.querySelectorAll('img');
     if (imgs.length === 0) return Promise.resolve();
@@ -54,20 +41,15 @@ function waitForImages(el: HTMLElement, timeoutMs = 2000): Promise<void> {
 }
 
 /**
- * Render a sheet and wait until its DOM element is fully laid out.
- * v12: render(true) is sync, element is available after a short delay.
- * v13+: render(true) returns a Promise (ApplicationV2), await it then poll.
- *
- * @returns The fully rendered DOM element
+ * v12 render(true) is synchronous. v13 and later (ApplicationV2) return a Promise,
+ * thus await it, then poll for the element.
  */
 export async function renderAndWaitForElement(sheet: any, maxWaitMs = 3000): Promise<HTMLElement> {
-    // Call render — in v13 this is a Promise, in v12 it returns the app synchronously
     const result = sheet.render(true);
     if (result instanceof Promise) {
         await result;
     }
 
-    // Poll for the element to become available
     const start = Date.now();
     const interval = 100;
     let el: HTMLElement | null = null;
@@ -78,25 +60,21 @@ export async function renderAndWaitForElement(sheet: any, maxWaitMs = 3000): Pro
     }
 
     if (!el) {
-        throw new Error("Sheet element did not become available after render");
+        throw new Error(`Sheet element did not appear within ${maxWaitMs} ms of the render`);
     }
 
-    // Wait for layout/paint to settle and images to load
     await waitForLayout();
     await waitForImages(el);
-    // One more paint after images are done
+    // Settle again after the images load.
     await waitForLayout();
 
     return el;
 }
 
 /**
- * Temporarily force an element to its full content size for accurate capture.
- * Returns a restore function that reverts the changes.
- *
- * v13 ApplicationV2 sets inline width/height/overflow on the sheet element,
- * which causes html-to-image to clip the capture. This removes those
- * constraints so the full content is visible for the screenshot.
+ * Strips the inline size and position styles that v13 ApplicationV2 and the Foundry
+ * window manager set. Those styles make html-to-image clip and offset the capture.
+ * Returns a restore function.
  */
 export function expandForCapture(el: HTMLElement): () => void {
     const saved = {
@@ -111,16 +89,12 @@ export function expandForCapture(el: HTMLElement): () => void {
         transform: el.style.transform,
     };
 
-    // Remove dimension constraints — let the element size to its content
     el.style.overflow = 'visible';
     el.style.width = 'auto';
     el.style.height = 'auto';
     el.style.maxWidth = 'none';
     el.style.maxHeight = 'none';
 
-    // Reset positioning so the content renders at (0,0) in the capture.
-    // Foundry's window manager sets left/top/transform on the element,
-    // which causes html-to-image to render content offset within the canvas.
     el.style.position = 'static';
     el.style.left = '0';
     el.style.top = '0';
@@ -139,9 +113,6 @@ export function expandForCapture(el: HTMLElement): () => void {
     };
 }
 
-/**
- * Close a sheet in a version-safe manner.
- */
 export function closeSheet(sheet: any): void {
     if (!sheet) return;
 

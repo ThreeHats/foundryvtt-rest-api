@@ -1,6 +1,9 @@
 import { IRestApiSystem } from "./IRestApiSystem";
 
-export class a5e implements IRestApiSystem {
-    ACTOR_CURRENCY_ATTRIBUTE = "system.currency";
-    // TODO ADD SOME MORE THINGS FOR SPECIALIZE FUNCTION BASED ON SYSTEM ???
-}; 
+/**
+ * Level Up: Advanced 5th Edition. Implements only the generic path (the default
+ * `system.attributes.hp`). Advanced filters, the creature index and named resources
+ * are left out on purpose. Those endpoints report a5e as unsupported, and do not
+ * guess at its data model.
+ */
+export class a5e implements IRestApiSystem {}

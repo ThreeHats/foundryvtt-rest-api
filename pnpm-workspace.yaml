@@ -1,12 +1,21 @@
 overrides:
+  handlebars: ^4.7.9
+  socket.io-client: ^4.8.1
   socket.io-parser: '>=4.2.3'
   ws: '>=8.18.0'
-  tinymce: '>=7.0.0'
-  esbuild: '>=0.25.0'
+  tinymce: ^7.0.0
+  esbuild: '>=0.25.0 <0.27.2'
   parseuri: '>=0.0.6'
   glob: '>=10.5.0'
 
+# The pinned pnpm (package.json) reads onlyBuiltDependencies, not allowBuilds.
+# Keep the two lists the same.
 allowBuilds:
   esbuild: true
   '@parcel/watcher': true
   unrs-resolver: true
+
+onlyBuiltDependencies:
+  - esbuild
+  - '@parcel/watcher'
+  - unrs-resolver

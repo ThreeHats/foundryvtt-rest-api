@@ -1,5 +1,6 @@
 import { ModuleLogger } from "./logger";
 import { SearchEntry, matchesAllFilters } from "./search";
+import { escapeHtml } from "./html";
 
 export interface SearchResult {
   entry: SearchEntry;
@@ -11,6 +12,8 @@ export interface SearchOptions {
   limit?: number;
   excludeCompendiums?: boolean;
   filters?: Record<string, string>;
+  /** Drops an entry before the cut at `limit`. It must give the same answer for the same entry. */
+  exclude?: (entry: SearchEntry) => boolean;
 }
 
 const TAGLINE_LABELS: Record<string, string> = {
@@ -38,10 +41,6 @@ class NativeSearchIndex {
     return TAGLINE_LABELS[documentType] ?? `${documentType}s Directory`;
   }
 
-  /**
-   * Build the world entity index synchronously from all game collections.
-   * Safe to call multiple times — clears and rebuilds each time.
-   */
   build(): void {
     this.worldEntries.clear();
     const typeCollectionMap: Record<string, any> = {
@@ -65,10 +64,6 @@ class NativeSearchIndex {
     ModuleLogger.info(`Search index built: ${count} world entities indexed`);
   }
 
-  /**
-   * Add or update a single world entity in the index.
-   * Called by build() and by Foundry create/update hooks.
-   */
   addWorldEntry(entity: any, documentType?: string): void {
     const docType = documentType ?? entity.documentName;
     if (!docType || !entity.uuid || !entity.name) return;
@@ -92,15 +87,11 @@ class NativeSearchIndex {
     this.addWorldEntry(entity);
   }
 
-  /** Remove a world entity from the index by UUID. Called by delete hooks. */
   removeWorldEntry(uuid: string): void {
     this.worldEntries.delete(uuid);
   }
 
-  /**
-   * Build the compendium entry index asynchronously.
-   * Deduplicated — concurrent callers share the same in-flight promise.
-   */
+  // Concurrent callers share one in-flight build.
   private async buildCompendiums(): Promise<void> {
     if (this.compendiumsIndexed) return;
     if (this.compendiumsBuildPromise) {
@@ -143,65 +134,58 @@ class NativeSearchIndex {
   }
 
   /**
-   * Score a name against a query string.
-   * Returns null if no match; otherwise { score, formattedMatch }.
-   *
-   * Score tiers:
-   *   100 — exact match (case-insensitive)
-   *    80 — name starts with query
-   *    60 — name contains query as a substring
-   *    40 — any word in the name starts with query
-   *    20 — subsequence match (all query chars appear in order)
+   * Score tiers: 100 exact, 80 prefix, 60 substring, 40 word prefix,
+   * 20 subsequence. Null when nothing matches.
    */
   private scoreMatch(name: string, query: string): { score: number; formattedMatch: string } | null {
     if (!name || !query) return null;
     const nameLower = name.toLowerCase();
     const queryLower = query.toLowerCase();
 
+    // formattedMatch is HTML, and a player can set a document name.
+    const esc = escapeHtml;
+
     if (nameLower === queryLower) {
-      return { score: 100, formattedMatch: `<strong>${name}</strong>` };
+      return { score: 100, formattedMatch: `<strong>${esc(name)}</strong>` };
     }
 
     if (nameLower.startsWith(queryLower)) {
       return {
         score: 80,
-        formattedMatch: `<strong>${name.slice(0, query.length)}</strong>${name.slice(query.length)}`
+        formattedMatch: `<strong>${esc(name.slice(0, query.length))}</strong>${esc(name.slice(query.length))}`
       };
     }
 
     const idx = nameLower.indexOf(queryLower);
     if (idx !== -1) {
+      const end = idx + query.length;
       return {
         score: 60,
-        formattedMatch: `${name.slice(0, idx)}<strong>${name.slice(idx, idx + query.length)}</strong>${name.slice(idx + query.length)}`
+        formattedMatch: `${esc(name.slice(0, idx))}<strong>${esc(name.slice(idx, end))}</strong>${esc(name.slice(end))}`
       };
     }
 
     const words = name.split(/\s+/);
     for (const word of words) {
       if (word.toLowerCase().startsWith(queryLower)) {
-        return { score: 40, formattedMatch: name };
+        return { score: 40, formattedMatch: esc(name) };
       }
     }
 
-    // Subsequence check: all chars of query appear in name in order
+    // Subsequence: every query char appears in order.
     let qi = 0;
     for (let ni = 0; ni < nameLower.length && qi < queryLower.length; ni++) {
       if (nameLower[ni] === queryLower[qi]) qi++;
     }
     if (qi === queryLower.length) {
-      return { score: 20, formattedMatch: name };
+      return { score: 20, formattedMatch: esc(name) };
     }
 
     return null;
   }
 
-  /**
-   * Search the index for entities matching the query.
-   * Results are sorted by score descending, then name ascending for ties.
-   */
   async search(query: string, options: SearchOptions = {}): Promise<SearchResult[]> {
-    const { limit = 200, excludeCompendiums = false, filters } = options;
+    const { limit = 200, excludeCompendiums = false, filters, exclude } = options;
 
     if (!this.isReady) {
       this.build();
@@ -216,20 +200,29 @@ class NativeSearchIndex {
       }
     }
 
-    const results: SearchResult[] = [];
+    const matches: SearchResult[] = [];
     for (const entry of entries) {
       if (filters && !matchesAllFilters(entry, filters)) continue;
       if (query) {
         const match = this.scoreMatch(entry.name, query);
         if (!match) continue;
-        results.push({ entry, score: match.score, formattedMatch: match.formattedMatch });
+        matches.push({ entry, score: match.score, formattedMatch: match.formattedMatch });
       } else {
-        results.push({ entry, score: 0, formattedMatch: entry.name });
+        matches.push({ entry, score: 0, formattedMatch: escapeHtml(entry.name) });
       }
     }
 
-    results.sort((a, b) => b.score - a.score || a.entry.name.localeCompare(b.entry.name));
-    return results.slice(0, limit);
+    matches.sort((a, b) => b.score - a.score || a.entry.name.localeCompare(b.entry.name));
+    if (!exclude) return matches.slice(0, limit);
+
+    // `exclude` runs in rank order and stops at the limit. An entry that it
+    // drops gets no place in the limit, and it runs for few entries.
+    const results: SearchResult[] = [];
+    for (const match of matches) {
+      if (results.length >= limit) break;
+      if (!exclude(match.entry)) results.push(match);
+    }
+    return results;
   }
 }
 

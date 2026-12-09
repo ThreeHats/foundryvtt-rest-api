@@ -1,22 +1,16 @@
 import { ModuleLogger } from "../utils/logger";
+import { moduleId } from "../constants";
+import type { FoundryRestApi } from "../types";
 import type { WebSocketManager } from "./webSocketManager";
 
-// remoteRequest.ts implements the cross-world tunnel CLIENT side. It's the
-// public API exported as `module.api.remoteRequest(...)` that other modules
-// call to invoke actions on other Foundry worlds owned by the same relay account.
-//
-// Architecture:
-//   1. Source module calls module.api.remoteRequest(targetClientId, action, payload)
-//   2. We send a "remote-request" WS message via the existing connection
-//   3. The relay validates source's connection token has allowedTargetClients
-//      including targetClientId AND remoteScopes including the action's scope
-//   4. The relay forwards the action to the target Foundry module
-//   5. Target processes, responds — relay routes the response back to source
-//      as a "remote-response" message with our requestId
-//   6. We resolve the matching pending Promise
-//
-// The source module never holds an HTTP API key. The cross-world capability
-// is bounded by what the source's connection token explicitly allows.
+/**
+ * Client side of the cross-world tunnel, exposed as module.api.remoteRequest().
+ * A "remote-request" goes out over the existing WS connection. The relay checks the
+ * source token's allowedTargetClients and remoteScopes, forwards the action to the
+ * target world, and returns a "remote-response" with the same requestId.
+ * The module holds no credential of its own. The connection token is the only limit
+ * on what this tunnel can reach.
+ */
 
 interface PendingRemoteRequest {
   resolve: (data: any) => void;
@@ -26,9 +20,7 @@ interface PendingRemoteRequest {
 
 const pendingRemoteRequests = new Map<string, PendingRemoteRequest>();
 
-// Default timeout — generous because some actions (like uploading a large
-// file or transferring an entity that requires a headless auto-start) can
-// take a while to complete.
+// The relay can take longer: to 60 s for a headless start, then 60 s for the action.
 const DEFAULT_TIMEOUT_MS = 60_000;
 
 let nextRequestSeq = 0;
@@ -38,37 +30,18 @@ function nextRequestId(action: string): string {
 }
 
 export interface RemoteRequestOptions {
-  // Auto-start a headless session for the target if it's offline AND the
-  // target's KnownClient row has autoStartOnRemoteRequest enabled. Default true.
+  /** Start a headless session when the target is offline and its KnownClient row
+   * allows it. Default true. */
   autoStartIfOffline?: boolean;
-  // Per-call timeout override (milliseconds).
   timeoutMs?: number;
 }
 
-// remoteRequest sends a cross-world action through the relay. Returns a
-// Promise that resolves with the target's response data, or rejects with an
-// Error if anything fails.
-//
-// Common actions (the relay enforces ActionToScopeRequired in scopes.go):
-//   - "create"          → entity:write
-//   - "entity"          → entity:read
-//   - "create-user"     → user:write  (creates a user with name/role/password)
-//   - "upload-file"     → file:write
-//   - "download-file"   → file:read
-//   - "file-system"     → file:read
-//   - "create-folder"   → structure:write
-//   - "structure"       → structure:read
-//   - "get-users"       → user:read
-//   - "macro-execute"   → macro:execute
-//   - "chat-messages"   → chat:read
-//   - "chat-send"       → chat:write
-//   - "get-scene"       → scene:read
-//   - "switch-scene"    → scene:write
-//
-// Example:
-//   const result = await module.api.remoteRequest("fvtt_other_world", "create-user", {
-//     name: "Alice", role: 1, password: "secret"
-//   });
+/**
+ * Resolves with the target's response data, and rejects on any failure. Each action
+ * maps to a required scope, and the relay enforces that mapping
+ * (ActionToScopeRequired in scopes.go): create -> entity:write, create-user ->
+ * user:write.
+ */
 export function remoteRequest(
   socketManager: WebSocketManager | null,
   targetClientId: string,
@@ -126,8 +99,7 @@ export function remoteRequest(
   });
 }
 
-// handleRemoteResponse is the WS message handler that resolves a pending
-// remoteRequest Promise. Called by the router registered in routers/all.ts.
+// Registered by routers/all.ts.
 export function handleRemoteResponse(data: any): void {
   const requestId = data?.requestId as string | undefined;
   if (!requestId) {
@@ -147,4 +119,103 @@ export function handleRemoteResponse(data: any): void {
     return;
   }
   pending.resolve(data.data ?? null);
+}
+
+/**
+ * Socket delegation: a GM without the relay slot (deferred by 4004) asks the GM
+ * that holds it to send on its behalf. Only a connected full GM answers.
+ *
+ * These operations run with the answering GM's relay credentials, so the sender must
+ * be a full GM. Foundry stamps the sender's user id as the listener's second argument
+ * (`handleCustomSocket` emits `(channel, data, socket.user.id)` on every supported
+ * version). The `data` payload is attacker-controlled and proves nothing.
+ */
+export function registerDelegateListener(): void {
+  (game.socket as any)?.on(`module.${moduleId}`, (data: any, senderId?: string) => {
+    void handleDelegateMessage(data, senderId);
+  });
+}
+
+/**
+ * `User#isGM` is true for an Assistant GM (role 3) on v12, v13 and v14. The relay
+ * slot belongs to a full GM (role 4). An Assistant GM that passes `isGM` would
+ * drive that connection, in every world the token reaches. Only role 4 qualifies.
+ */
+function isFullGMSocketSender(senderId: unknown): boolean {
+  if (typeof senderId !== "string" || !senderId) return false;
+  return (game.users?.get(senderId) as any)?.role === 4;
+}
+
+/** Ignores a player, an Assistant GM, and any message with no server-stamped sender. */
+export async function handleDelegateMessage(data: any, senderId?: string): Promise<void> {
+  if (!data || typeof data !== "object") return;
+  if (!isFullGMSocketSender(senderId)) return;
+
+  const mod = game.modules.get(moduleId) as FoundryRestApi;
+  if (!mod?.socketManager?.isConnected()) return;
+
+  const { type, delegateId } = data;
+  if (!delegateId) return;
+
+  // Reply only to the asking GM: the payload can hold world data other clients
+  // must not see.
+  const respond = (success: boolean, payload: any) => {
+    (game.socket as any).emit(
+      `module.${moduleId}`,
+      {
+        type: "ws-delegate-result",
+        delegateId,
+        success,
+        ...(success ? { data: payload } : { error: String(payload) })
+      },
+      { recipients: [senderId] }
+    );
+  };
+
+  if (type === "ws-send-and-wait") {
+    const { message, responseType, timeoutMs } = data;
+    if (typeof responseType !== "string" || !responseType) {
+      respond(false, "responseType is required");
+      return;
+    }
+
+    // A waiter does not replace the handler of the type. Each waiter reads only
+    // its own requestId, thus two waits on one type are safe.
+    const manager = mod.socketManager;
+    let settled = false;
+    const settle = (success: boolean, payload: any) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      manager.removeMessageWaiter(responseType, waiter);
+      respond(success, payload);
+    };
+    const waiter = (msg: any) => {
+      if (msg?.requestId !== message?.requestId) return;
+      settle(true, msg);
+    };
+    const timeout = window.setTimeout(() => settle(false, "Relay request timed out"), timeoutMs ?? 30_000);
+
+    // The messages of a route type are API requests, not responses.
+    if (!manager.addMessageWaiter(responseType, waiter)) {
+      settled = true;
+      clearTimeout(timeout);
+      respond(false, `Response type '${responseType}' is already handled and cannot be delegated`);
+      return;
+    }
+    // No reply can come for a message that did not go out.
+    if (!manager.send(message)) {
+      settle(false, "Failed to send the message over WebSocket");
+    }
+  }
+
+  if (type === "remoteRequest-delegate") {
+    const { targetClientId, action, payload, opts } = data;
+    try {
+      const result = await remoteRequest(mod.socketManager, targetClientId, action, payload, opts);
+      respond(true, result);
+    } catch (err) {
+      respond(false, (err as Error).message);
+    }
+  }
 }

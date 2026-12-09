@@ -3,7 +3,9 @@ import { ModuleLogger } from "../../utils/logger";
 import { resolveRequestUser, hasPermission } from "../../utils/permissions";
 import { renderAndWaitForElement, closeSheet, expandForCapture } from "../../utils/sheetCompat";
 import { toPng, toJpeg } from "html-to-image";
-import { getSessionForSheet, captureFrame, getFullBoundingBox } from "../streaming/interactiveSession";
+import {
+    getSessionForSheet, isSheetInSession, leaveSheetToSessions, captureFrame, getFullBoundingBox, clampCaptureOptions
+} from "../streaming/interactiveSession";
 
 export const router = new Router("sheetScreenshotRouter");
 
@@ -15,6 +17,7 @@ router.addRoute({
 
         let sheet: any = null;
         let shouldCloseSheet = false;
+        let restoreSize: (() => void) | null = null;
 
         try {
             const { user, shouldReturn } = resolveRequestUser(data, socketManager, "sheet-screenshot-result");
@@ -23,7 +26,8 @@ router.addRoute({
             let actor: Actor | TokenDocument | null = null;
             if (data.uuid) {
                 actor = await fromUuid(data.uuid) as Actor;
-            } else if (data.selected) {
+            } else if (data.selected && (!user || user.isGM)) {
+                // The selection is the selection of the GM, thus a player cannot use it.
                 const controlledTokens = canvas?.tokens?.controlled;
                 if (controlledTokens && controlledTokens.length > 0) {
                     if (data.actor) {
@@ -34,16 +38,9 @@ router.addRoute({
                 }
             }
 
-            if (user && actor) {
-                if (!hasPermission(actor, user, "OBSERVER")) {
-                    socketManager?.send({
-                        type: "sheet-screenshot-result",
-                        requestId: data.requestId,
-                        error: `User '${user.name}' does not have permission to view this sheet`,
-                        success: false
-                    });
-                    return;
-                }
+            // The 'not found' reply does not show that a hidden actor exists.
+            if (user && actor && !hasPermission(actor, user, "OBSERVER")) {
+                actor = null;
             }
 
             if (!actor) {
@@ -67,27 +64,16 @@ router.addRoute({
                 return;
             }
 
-            const scale = data.scale || 1;
-            const quality = data.quality ?? 0.9;
+            const { quality, scale } = clampCaptureOptions(data.quality, data.scale, 0.9);
             const useJpeg = data.format === 'jpeg';
             const mimeType = useJpeg ? 'image/jpeg' : 'image/png';
 
-            // Check if an interactive session already has this sheet open.
-            // If so, use its capture instead of rendering/moving a new sheet.
+            // Reuse an open session's capture rather than render a second sheet.
             const existingSession = getSessionForSheet(sheet);
             if (existingSession) {
-                ModuleLogger.info(`Using existing interactive session for screenshot capture`);
+                ModuleLogger.info(`Reusing the open interactive session for the screenshot capture`);
 
-                // Override quality/scale temporarily for this capture
-                const savedQuality = existingSession.quality;
-                const savedScale = existingSession.scale;
-                existingSession.quality = quality;
-                existingSession.scale = scale;
-
-                const frame = await captureFrame(existingSession);
-
-                existingSession.quality = savedQuality;
-                existingSession.scale = savedScale;
+                const frame = await captureFrame(existingSession, false, { quality, scale });
 
                 if (!frame) {
                     socketManager?.send({
@@ -99,10 +85,9 @@ router.addRoute({
                     return;
                 }
 
-                // Convert to requested format if PNG (captureFrame always returns JPEG)
+                // captureFrame always returns JPEG, so PNG needs a re-capture.
                 let imageData = frame.imageData;
                 if (!useJpeg) {
-                    // Re-capture as PNG from the session element
                     const el = existingSession.sheetElement;
                     const fullBox = getFullBoundingBox(el);
                     const captureWidth = Math.max(el.offsetWidth, el.scrollWidth, fullBox.width);
@@ -127,11 +112,22 @@ router.addRoute({
                 return;
             }
 
-            // No active session — render sheet ourselves
-            const element = await renderAndWaitForElement(sheet);
-            shouldCloseSheet = true;
+            // A session that prepares uses this sheet and has no frame to give yet.
+            if (isSheetInSession(sheet)) {
+                socketManager?.send({
+                    type: "sheet-screenshot-result",
+                    requestId: data.requestId,
+                    error: "An interactive session for this sheet is starting. Try again.",
+                    success: false
+                });
+                return;
+            }
 
-            const restoreSize = expandForCapture(element);
+            // A sheet that the GM had open stays open.
+            shouldCloseSheet = sheet.rendered !== true;
+            const element = await renderAndWaitForElement(sheet);
+
+            restoreSize = expandForCapture(element);
             await new Promise<void>(resolve => setTimeout(resolve, 50));
 
             const fullBox = getFullBoundingBox(element);
@@ -151,11 +147,13 @@ router.addRoute({
                 : await toPng(element, captureOpts);
 
             restoreSize();
+            restoreSize = null;
 
             const width = Math.round(captureWidth * scale);
             const height = Math.round(captureHeight * scale);
 
-            closeSheet(sheet);
+            // A session can start on the sheet during the capture.
+            if (shouldCloseSheet && !leaveSheetToSessions(sheet)) closeSheet(sheet);
             shouldCloseSheet = false;
 
             socketManager?.send({
@@ -171,7 +169,8 @@ router.addRoute({
             ModuleLogger.info(`Sent sheet screenshot: ${width}x${height}, ${mimeType}`);
         } catch (error) {
             ModuleLogger.error(`Error capturing sheet screenshot:`, error);
-            if (shouldCloseSheet) closeSheet(sheet);
+            restoreSize?.();
+            if (shouldCloseSheet && !leaveSheetToSessions(sheet)) closeSheet(sheet);
             socketManager?.send({
                 type: "sheet-screenshot-result",
                 requestId: data.requestId,

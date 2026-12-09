@@ -1,9 +1,10 @@
 import { WebSocketManager } from "./network/webSocketManager";
 
-// WebSocket close codes
+/** Close codes shared with the relay. The relay sends these values, thus the names
+ * and the numbers must not change. */
 export enum WSCloseCodes {
   Normal = 1000,
-  PolicyViolation = 1008,  // Used for invalid API key, unauthorized access
+  PolicyViolation = 1008,  // Invalid API key. The module does not reconnect.
   NoClientId = 4001,
   NoAuth = 4002,
   NoConnectedGuild = 4003,
@@ -12,7 +13,6 @@ export enum WSCloseCodes {
   ServerShutdown = 4005,
 }
 
-// Module-specific interfaces
 export interface FoundryRestApi extends Game.ModuleData<any> {
   socketManager: WebSocketManager | null;
   api: FoundryRestApiAPI;
@@ -25,9 +25,10 @@ export interface FoundryRestApiAPI {
   search: (query: string, filter?: string) => Promise<any[]>;
   getByUuid: (uuid: string) => Promise<any>;
   openConnectionDialog: () => void;
-  // remoteRequest invokes an action on another Foundry world via the relay's
-  // cross-world tunnel. Bounded by the connection token's allowedTargetClients
-  // + remoteScopes. Returns the target's response data, or rejects with an Error.
+  /**
+   * Runs an action on another world through the relay's cross-world tunnel. The
+   * token's allowedTargetClients and remoteScopes limit what it can reach.
+   */
   remoteRequest: (
     targetClientId: string,
     action: string,
@@ -36,38 +37,4 @@ export interface FoundryRestApiAPI {
   ) => Promise<any>;
 }
 
-export interface WebSocketMessage {
-  type: string;
-  data: any;
-  sender?: string;
-  timestamp?: number;
-}
-
-export interface ChatMessage {
-  content: string;
-  sender: string;
-  timestamp: number;
-}
-
-export interface BackupFolder {
-  path: string;
-  name: string;
-}
-
-// Server route types
-export declare namespace ServerRoutes {
-  export interface BackupResponse {
-    backups: string[];
-  }
-  
-  export interface APIDocsResponse {
-    message: string;
-    endpoints: {
-      path: string;
-      description: string;
-    }[];
-  }
-}
-
-// Make sure TypeScript sees this file as a module
 export {};

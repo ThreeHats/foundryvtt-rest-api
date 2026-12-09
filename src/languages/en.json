@@ -1,10 +1,71 @@
 {
-  "foundryvtt-rest-api.communication-panel": "Communication Panel",
-  "foundryvtt-rest-api.message-placeholder": "Hello from Foundry VTT!",
-  "foundryvtt-rest-api.send": "Send",
-  "foundryvtt-rest-api.dialogs.nosystemfound.title": "System Not Recognized",
-  "foundryvtt-rest-api.dialogs.nosystemfound.content": "This system is not currently fully supported. This means that the module does not know how to best handle this system's items, but can still operate in a limited fashion.<br><br>You can configure the module's settings yourself, but it requires a bit of technical know-how.<br><br>If you have any questions, ping <strong>Wasp#2005</strong> on the Foundry discord.",
-  "foundryvtt-rest-api.dialogs.systemfound.title": "System Recognized",
-  "foundryvtt-rest-api.dialogs.systemfound.content": "This system was previously not supported, but in an recent update it was added as a supported system!<br><br>Do you want to load this system's default Item Pile settings?",
-  "foundryvtt-rest-api.dialogs.systemfound.confirm": "Apply System Defaults"
+  "FOUNDRYRESTAPI": {
+    "Settings": {
+      "ConnectionMenu": {
+        "Name": "REST API Connection",
+        "Label": "Manage Connection",
+        "Hint": "Pair this world with the relay, change the relay URL, or unpair this browser."
+      },
+      "WsRelayUrl": {
+        "Name": "WebSocket Relay URL",
+        "Hint": "The address of the relay server. The REST API Connection menu sets it."
+      },
+      "CustomName": {
+        "Name": "Custom Client Name",
+        "Hint": "An optional label for this world in the relay client list."
+      },
+      "LogLevel": {
+        "Name": "Log Level",
+        "Hint": "How much detail the module writes to the browser console.",
+        "Choices": {
+          "Debug": "Debug",
+          "Info": "Info",
+          "Warn": "Warn",
+          "Error": "Error"
+        }
+      },
+      "PingInterval": {
+        "Name": "Ping Interval (seconds)",
+        "Hint": "How often the module pings the relay to keep the connection open."
+      },
+      "ReconnectMaxAttempts": {
+        "Name": "Max Reconnect Attempts",
+        "Hint": "How many times the module retries after the connection closes. After that it retries every 5 minutes."
+      },
+      "ReconnectBaseDelay": {
+        "Name": "Reconnect Base Delay (ms)",
+        "Hint": "The wait before the first reconnect attempt. Each later attempt waits twice as long, up to 30 seconds."
+      },
+      "CodeExecutionPermission": {
+        "Name": "Code Execution Permission Level",
+        "Hint": "The lowest Foundry role that can run JavaScript through the API. This applies only to a request that names a Foundry user.",
+        "Choices": {
+          "Player": "Player",
+          "TrustedPlayer": "Trusted Player",
+          "AssistantGM": "Assistant GM",
+          "GameMaster": "Game Master"
+        }
+      },
+      "AllowExecuteJs": {
+        "Name": "Allow Execute JavaScript",
+        "Hint": "Allow the REST API to run JavaScript in this world through POST /execute-js. CAUTION: The code runs with full GM rights. It can read, change, or delete every document in the world, and it can change your Foundry user accounts. Turn this on only if you trust every application that the relay lets reach this world."
+      },
+      "AllowMacroExecute": {
+        "Name": "Allow Macro Execution",
+        "Hint": "Allow the REST API to run macros through POST /macro/{uuid}/execute. This setting also applies to each write of a Region behavior of type executeMacro. CAUTION: A script macro runs JavaScript with full GM rights. It can read, change, or delete every document in the world. Turn this on only if you trust every application that the relay lets reach this world."
+      },
+      "AllowMacroWrite": {
+        "Name": "Allow Macro Creation/Editing",
+        "Hint": "Allow the REST API to create, update, or delete macros. This setting also applies to each write of a Region behavior of type executeScript. CAUTION: An attacker can write malicious code into a macro, then run that macro later. Turn this on only if you trust every application that the relay lets reach this world."
+      },
+      "NotifyOnExecuteJs": {
+        "Name": "Notify on Execute JS",
+        "Hint": "Whisper a message to the GMs each time the API runs execute-js. Turn it off if a trusted integration makes the whispers too frequent. The relay controls the Discord and email notifications separately."
+      },
+      "NotifyOnMacroExecute": {
+        "Name": "Notify on Macro Execute",
+        "Hint": "Whisper a message to the GMs each time the API runs a macro. Turn it off if a trusted integration makes the whispers too frequent. The relay controls the Discord and email notifications separately."
+      }
+    }
+  }
 }

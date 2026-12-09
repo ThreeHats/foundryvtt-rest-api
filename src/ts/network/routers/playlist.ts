@@ -54,7 +54,6 @@ function serializePlaylist(playlist: any) {
     };
 }
 
-// Get all playlists
 router.addRoute({
     actionType: "get-playlists",
     handler: async (data, context) => {
@@ -83,7 +82,6 @@ router.addRoute({
     }
 });
 
-// Play a playlist or specific sound
 router.addRoute({
     actionType: "playlist-play",
     handler: async (data, context) => {
@@ -121,7 +119,6 @@ router.addRoute({
     }
 });
 
-// Stop a playlist
 router.addRoute({
     actionType: "playlist-stop",
     handler: async (data, context) => {
@@ -153,7 +150,6 @@ router.addRoute({
     }
 });
 
-// Skip to next track
 router.addRoute({
     actionType: "playlist-next",
     handler: async (data, context) => {
@@ -185,7 +181,6 @@ router.addRoute({
     }
 });
 
-// Set volume
 router.addRoute({
     actionType: "playlist-volume",
     handler: async (data, context) => {
@@ -209,9 +204,8 @@ router.addRoute({
             if (sound) {
                 await sound.update({ volume });
             } else {
-                // Update the playlist's master volume rather than each PlaylistSound individually.
-                // Updating PlaylistSound documents triggers PlaylistSound#_createSound, which
-                // requires the AudioContext to be unlocked — this fails in headless environments.
+                // Master volume, not per-PlaylistSound: that path calls _createSound,
+                // which needs an unlocked AudioContext and fails headless.
                 await playlist.update({ volume });
             }
 
@@ -231,7 +225,6 @@ router.addRoute({
     }
 });
 
-// Stop a playing sound
 router.addRoute({
     actionType: "stop-sound",
     handler: async (data, context) => {
@@ -271,7 +264,6 @@ router.addRoute({
     }
 });
 
-// Play a one-shot sound effect
 router.addRoute({
     actionType: "play-sound",
     handler: async (data, context) => {
@@ -285,10 +277,10 @@ router.addRoute({
             if (user) assertGM(user, "play sounds");
 
             const { src, volume, loop } = data;
-            if (!src) throw new Error("src is required");
+            if (!src) throw new Error("'src' is required");
 
-            // push=true broadcasts to all connected clients via Foundry's socket;
-            // don't await local playback (it hangs in headless and doesn't matter there)
+            // push=true broadcasts over the Foundry socket. Local playback is
+            // not awaited: it stalls in a headless browser and is not needed.
             (foundry as any).audio.AudioHelper.play({
                 src,
                 volume: volume ?? 0.5,

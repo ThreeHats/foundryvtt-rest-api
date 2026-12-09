@@ -1,38 +1,24 @@
 import { moduleId } from "../constants";
 import { ModuleLogger } from "./logger";
 import { FoundryRestApi } from "../types";
+import { escapeHtml } from "./html";
 
 /**
- * Module-side notification emitter.
- *
- * The Foundry module reports in-Foundry events (settings changes, execute-js,
- * macro-execute) to the relay via the existing authenticated WebSocket. The
- * relay's unified notification dispatcher receives these events and routes them
- * to the user's configured destinations (Discord webhook, email) per the
- * notification settings stored in the database.
- *
- * The module no longer holds any webhook URLs or per-channel config — that
- * lives on the relay side, where it can be configured per-account AND per
- * scoped-API-key. This module is just a thin emitter.
+ * Emits module events to the relay over the authenticated WebSocket. The relay owns
+ * all webhook and email routing per account and per scoped key. This file only emits
+ * the event.
  */
 
 export type ModuleEventName = "settings-change" | "execute-js" | "macro-execute";
 
 export interface ModuleNotifyEvent {
   event: ModuleEventName;
-  details?: string; // Free-form description (e.g., script preview, setting name)
-  actor?: string;   // Who triggered the event (defaults to current user's name)
-  world?: string;   // World title (defaults to current world's title)
+  details?: string;
+  actor?: string;
+  world?: string;
 }
 
-/**
- * Send a notification event to the relay. The relay decides what to do with it
- * based on the user's notification settings.
- *
- * Fire-and-forget: failures are logged but do not bubble up. If the WebSocket
- * is not connected, the event is silently dropped (the relay can only notify
- * about events it receives).
- */
+/** Fire and forget: logs failures, and drops the event when the socket is down. */
 export function notifyRelay(evt: ModuleNotifyEvent): void {
   const module = game.modules.get(moduleId) as FoundryRestApi | undefined;
   const sm = module?.socketManager;
@@ -52,4 +38,66 @@ export function notifyRelay(evt: ModuleNotifyEvent): void {
   } catch (err) {
     ModuleLogger.warn(`Failed to emit module-notify event ${evt.event}:`, err);
   }
+}
+
+/** The kinds of GM notice whispers that this module posts. */
+export type ModuleNoticeKind = ModuleEventName | "relay-connect" | "relay-disconnect";
+
+/**
+ * The chat message flags of a GM notice whisper: `flags[moduleId].notice`.
+ * A consumer that relays whispers (for example to Discord) can skip these.
+ */
+export function moduleNoticeFlags(kind: ModuleNoticeKind): Record<string, any> {
+  return { [moduleId]: { notice: kind } };
+}
+
+const SENSITIVE_SETTING_KEYS = [
+  "wsRelayUrl",
+  "pairedRelayUrl",
+  "clientId",
+  "serverFingerprint",
+  "allowExecuteJs",
+  "allowMacroExecute",
+  "allowMacroWrite",
+  "codeExecutionPermission",
+  "notifyOnExecuteJs",
+  "notifyOnMacroExecute",
+];
+
+/**
+ * Warns the GMs when a sensitive world setting changes. The hook fires on every
+ * client, thus only the client of the user who made the change posts the
+ * whisper. The relay event goes from the client that holds the relay connection.
+ */
+export function onSensitiveSettingChange(setting: any, userId: string | undefined): void {
+  const key: string | undefined = setting?.key;
+  if (!key || !key.startsWith(moduleId + ".")) return;
+  const settingName = key.substring(moduleId.length + 1);
+  if (!SENSITIVE_SETTING_KEYS.includes(settingName)) return;
+
+  const changer: any = (userId ? game.users?.get(userId) : null) ?? null;
+  const changerName = changer?.name ?? userId ?? "Unknown user";
+
+  // notifyRelay sends nothing from a client with no relay connection.
+  notifyRelay({
+    event: "settings-change",
+    details: `${changerName} changed the setting \`${settingName}\``,
+    actor: changerName,
+  });
+
+  if (game.user?.isGM) {
+    ui.notifications?.warn(`The REST API setting "${escapeHtml(settingName)}" changed`);
+  }
+
+  if (!userId || userId !== game.user?.id) return;
+
+  const gmUserIds = (game.users?.filter((u: any) => u.isGM && u.active) ?? []).map((u: any) => u.id);
+  Promise.resolve()
+    .then(() => ChatMessage.create({
+      whisper: gmUserIds,
+      speaker: { alias: "REST API Module" } as any,
+      content: `<b>⚠ REST API setting changed:</b> ${escapeHtml(changerName)} changed <code>${escapeHtml(settingName)}</code>`,
+      flags: moduleNoticeFlags("settings-change"),
+    } as any))
+    .catch(err => ModuleLogger.warn(`Failed to post settings-change chat message:`, err));
 }

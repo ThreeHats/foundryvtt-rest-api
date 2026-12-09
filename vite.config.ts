@@ -29,8 +29,6 @@ if (foundryVttDataPaths.length === 0) {
   ));
 }
 
-console.log("VSCODE_INJECTION", process.env.VSCODE_INJECTION);
-
 // Ensure the Foundry VTT modules directory exists
 async function ensureDirectory(directoryPath) {
   try {
@@ -83,12 +81,10 @@ export default defineConfig({
       targets: [
         // Development targets — generate for all paths
         ...(!process.env.CI ? foundryVttDataPaths.flatMap(p => [
-          { src: "src/languages", dest: path.join(p, moduleId) },
-          { src: "src/templates", dest: path.join(p, moduleId) }
+          { src: "src/languages", dest: path.join(p, moduleId) }
         ]) : []),
         // CI/Production targets
-        { src: "src/languages", dest: "dist" },
-        { src: "src/templates", dest: "dist" }
+        { src: "src/languages", dest: "dist" }
       ],
       hook: "writeBundle",
     }),

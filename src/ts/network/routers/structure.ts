@@ -1,6 +1,9 @@
 import { Router } from "./baseRouter";
 import { ModuleLogger } from "../../utils/logger";
-import { resolveRequestUser, hasPermission, assertGM } from "../../utils/permissions";
+import { resolveRequestUser, hasPermission, assertGM, assertDocumentWriteAllowed, isPackVisible } from "../../utils/permissions";
+import { serializeSceneFor } from "./scene";
+import { journalDataFor } from "./entity";
+import { hasMoreCodePoints } from "../../utils/values";
 
 export const router = new Router("structureRouter");
 
@@ -14,7 +17,6 @@ router.addRoute({
       const { user, shouldReturn } = resolveRequestUser(data, socketManager, "structure-result");
       if (shouldReturn) return;
 
-      // Parse parameters with defaults
       const includeEntityData = data.includeEntityData ?? false;
       const path = data.path || null;
       const recursive = data.recursive ?? false;
@@ -24,7 +26,6 @@ router.addRoute({
         ? (Array.isArray(rawTypes) ? rawTypes : String(rawTypes).split(",").map(t => t.trim()).filter(Boolean))
         : ["Scene", "Actor", "Item", "JournalEntry", "RollTable", "Cards", "Macro", "Playlist"];
 
-      // Type mapping for game collections
       const typeCollectionMap = {
         "Scene": game.scenes,
         "Actor": game.actors,
@@ -36,14 +37,14 @@ router.addRoute({
         "Playlist": game.playlists
       };
 
-      // Helper function to get entity data, with optional permission filtering
       const getEntityData = (entity: any) => {
-        // If userId filtering is active, check permission
         if (user) {
           if (hasPermission(entity, user, "OBSERVER")) {
-            // Full data for OBSERVER+
             if (includeEntityData) {
-              return entity.toObject(false);
+              // A player gets the embedded documents of a scene through the get-scene rule.
+              if (entity.documentName === "Scene" && !user.isGM) return serializeSceneFor(entity, user);
+              // A player gets the pages of a journal through the journal-pages-get rule.
+              return journalDataFor(entity, entity.toObject(false), user);
             } else {
               return {
                 uuid: entity.uuid,
@@ -53,7 +54,6 @@ router.addRoute({
               };
             }
           } else if (hasPermission(entity, user, "LIMITED")) {
-            // Limited data only
             return {
               uuid: entity.uuid,
               name: entity.name,
@@ -62,7 +62,7 @@ router.addRoute({
               img: entity.img || null
             };
           } else {
-            return null; // No permission
+            return null;
           }
         }
 
@@ -78,7 +78,6 @@ router.addRoute({
         }
       };
 
-      // Helper to get filtered entities (filters out null for no-permission)
       const getFilteredEntities = (entities: any[]) => {
         return entities
           .filter((entity: any) => types.includes(entity.documentName))
@@ -86,7 +85,6 @@ router.addRoute({
           .filter((e: any) => e !== null);
       };
 
-      // Helper function to build folder structure recursively
       const buildFolderStructure = (parentFolder: any, currentDepth: number = 0): any => {
         if (!recursive || currentDepth >= recursiveDepth) {
           return {};
@@ -95,7 +93,6 @@ router.addRoute({
         const structure: any = {};
         const allFolders = game.folders?.contents || [];
 
-        // Get child folders
         const childFolders = allFolders.filter(f =>
           f.folder?.id === parentFolder?.id && types.includes(f.type)
         );
@@ -109,7 +106,6 @@ router.addRoute({
             ...buildFolderStructure(folder, currentDepth + 1)
           };
 
-          // Add entities in this folder
           const folderEntities = getFilteredEntities(folder.contents);
 
           if (folderEntities.length > 0) {
@@ -120,13 +116,12 @@ router.addRoute({
         return structure;
       };
 
-      // Start building the response
       let result: any = {};
 
       if (path && path.startsWith("Compendium.")) {
-        // Handle compendium path
         const pack = game.packs.get(path.replace("Compendium.", ""));
-        if (!pack) {
+        // A hidden pack gives the same error as an absent pack.
+        if (!pack || !isPackVisible(pack, user)) {
           throw new Error(`Compendium not found: ${path}`);
         }
 
@@ -152,7 +147,6 @@ router.addRoute({
           }
         };
       } else if (path && path.startsWith("Folder.")) {
-        // Handle specific folder path
         const folderMatch = path.match(/Folder\.([a-zA-Z0-9]+)/);
         if (!folderMatch) {
           throw new Error(`Invalid folder path: ${path}`);
@@ -166,24 +160,20 @@ router.addRoute({
         }
 
         if (!types.includes(startFolder.type)) {
-          throw new Error(`Folder type ${startFolder.type} not included in requested types`);
+          throw new Error(`Folder type '${startFolder.type}' is not in the requested types`);
         }
 
-        // Build structure starting from this folder
         result.folders = buildFolderStructure(startFolder);
 
-        // Add entities in the start folder
         const folderEntities = getFilteredEntities(startFolder.contents);
 
         if (folderEntities.length > 0) {
           result.entities = folderEntities;
         }
       } else {
-        // Handle root level structure
         if (recursive) {
           result.folders = buildFolderStructure(null);
         } else {
-          // Non-recursive: just return folder info without nesting
           const folders = game.folders?.contents || [];
           result.folders = {};
 
@@ -197,29 +187,22 @@ router.addRoute({
                 type: folder.type
               };
 
-              // Add entities in folder if requested
-              if (includeEntityData || !recursive) {
-                const folderEntities = getFilteredEntities(folder.contents);
+              // Folder entities always ride along, as in buildFolderStructure.
+              // includeEntityData picks full data over the summary in getEntityData.
+              const folderEntities = getFilteredEntities(folder.contents);
 
-                if (folderEntities.length > 0) {
-                  result.folders[folderKey].entities = folderEntities;
-                }
+              if (folderEntities.length > 0) {
+                result.folders[folderKey].entities = folderEntities;
               }
             }
           }
         }
 
-        // Add root entities (entities without folders)
         const rootEntities: any = {};
         for (const type of types) {
           const collection = typeCollectionMap[type as keyof typeof typeCollectionMap];
           if (collection) {
-            let entities;
-            if (user) {
-              entities = (collection as any).filter((e: any) => !e.folder).map(getEntityData).filter((e: any) => e !== null);
-            } else {
-              entities = (collection as any).filter((e: any) => !e.folder).map(getEntityData);
-            }
+            const entities = (collection as any).filter((e: any) => !e.folder).map(getEntityData).filter((e: any) => e !== null);
             if (entities.length > 0) {
               rootEntities[type.toLowerCase() + 's'] = entities;
             }
@@ -230,13 +213,11 @@ router.addRoute({
           result.entities = rootEntities;
         }
 
-        // Add compendium packs if requested, filtered by types
-        if (!path) { // Only show compendiums at root level
+        if (!path) { // Compendiums only at the root level.
           const compendiumPacks: any = {};
 
           for (const pack of game.packs.contents) {
-            // Filter compendiums by requested types
-            if (types.includes(pack.documentName)) {
+            if (types.includes(pack.documentName) && isPackVisible(pack, user)) {
               const packKey = pack.title || pack.collection;
 
               compendiumPacks[packKey] = {
@@ -307,10 +288,9 @@ router.addRoute({
       const folder = folders.find(f => f.name === data.name);
 
       if (!folder) {
-        throw new Error(`Folder not found with name: ${data.name}`);
+        throw new Error(`Folder not found: ${data.name}`);
       }
 
-      // Get folder contents, filtered by permission if userId provided
       let contents = folder.contents.map(entity => ({
         uuid: entity.uuid,
         id: entity.id,
@@ -350,6 +330,159 @@ router.addRoute({
   }
 });
 
+const FOLDER_NAME_MAX_LENGTH = 255;
+const FOLDER_DEPTH_FALLBACK = 4;
+
+/** The fields of a folder that the path plan reads. */
+export interface FolderRef {
+  id: string;
+  name: string;
+  type: string;
+  parentId: string | null;
+}
+
+/** One level of a folder path. `existingId` is null when the request must make the folder. */
+export interface FolderPlanStep {
+  name: string;
+  existingId: string | null;
+}
+
+/**
+ * Divides a folder path into names. The separator is `/` and there is no escape
+ * character. Each name loses its outer spaces, as a folder name does in Foundry.
+ */
+export function parseFolderPath(path: unknown): string[] {
+  if (typeof path !== "string") {
+    throw new Error("'path' must be a string");
+  }
+  const segments = path.split("/").map(segment => segment.trim());
+  for (const segment of segments) {
+    if (segment === "") {
+      throw new Error("'path' has an empty folder name. Put one '/' between two names, and none at the start or the end");
+    }
+    if (hasMoreCodePoints(segment, FOLDER_NAME_MAX_LENGTH)) {
+      throw new Error(`A folder name in 'path' can hold ${FOLDER_NAME_MAX_LENGTH} characters at most`);
+    }
+  }
+  return segments;
+}
+
+/**
+ * Finds the folder to use for each name, from the start parent down. A match has
+ * the same type, the same parent and the same name. The case of the name counts.
+ */
+export function buildFolderPlan(
+  segments: string[],
+  folders: FolderRef[],
+  folderType: string,
+  parentId: string | null,
+  parentDepth: number,
+  maxDepth: number
+): FolderPlanStep[] {
+  const finalDepth = parentDepth + segments.length;
+  if (finalDepth > maxDepth) {
+    throw new Error(`The path ends at folder depth ${finalDepth}. The maximum folder depth is ${maxDepth}`);
+  }
+
+  const steps: FolderPlanStep[] = [];
+  let currentParent: string | null = parentId;
+  let parentExists = true;
+  for (const name of segments) {
+    const match: FolderRef | undefined = parentExists
+      ? folders.find(folder => folder.type === folderType && folder.parentId === currentParent && folder.name === name)
+      : undefined;
+    steps.push({ name, existingId: match ? match.id : null });
+    parentExists = match !== undefined;
+    currentParent = match ? match.id : null;
+  }
+  return steps;
+}
+
+function folderDepth(folder: any): number {
+  let depth = 0;
+  for (let current = folder; current; current = current.folder) depth++;
+  return depth;
+}
+
+function folderReply(folder: any) {
+  return {
+    id: folder.id,
+    uuid: folder.uuid,
+    name: folder.name,
+    type: folder.type,
+    parentFolder: folder.folder?.id || null
+  };
+}
+
+/** The end of an error text: the folders that the request made before the failure. */
+function keptFoldersText(created: string[]): string {
+  return created.length > 0
+    ? ` This request made these folders before the failure, and they stay: ${created.join(", ")}`
+    : " This request made no folder";
+}
+
+async function createFolderPath(data: any): Promise<object> {
+  if (data.name !== undefined && data.name !== null && data.name !== "") {
+    throw new Error("Give 'name' or 'path', not the two");
+  }
+  if (data.folderId) {
+    throw new Error("'folderId' does not apply to a request with 'path'");
+  }
+  if (typeof data.folderType !== "string" || data.folderType === "") {
+    throw new Error("'folderType' is required");
+  }
+  const segments = parseFolderPath(data.path);
+
+  let parentFolder: any = null;
+  if (data.parentFolderId) {
+    parentFolder = game.folders?.get(data.parentFolderId);
+    if (!parentFolder) throw new Error(`Parent folder not found: ${data.parentFolderId}`);
+    if (parentFolder.type !== data.folderType) {
+      throw new Error(`The parent folder has the type '${parentFolder.type}', not '${data.folderType}'`);
+    }
+  }
+
+  const folders: FolderRef[] = ((game.folders as any)?.contents ?? []).map((folder: any) => ({
+    id: folder.id,
+    name: folder.name,
+    type: folder.type,
+    parentId: folder.folder?.id ?? null
+  }));
+  const maxDepth = Number((CONST as any).FOLDER_MAX_DEPTH) || FOLDER_DEPTH_FALLBACK;
+  const plan = buildFolderPlan(
+    segments, folders, data.folderType, parentFolder?.id ?? null, folderDepth(parentFolder), maxDepth
+  );
+
+  const created: string[] = [];
+  let current: any = parentFolder;
+  // A different request can delete a folder while this request waits for Foundry.
+  const assertInWorld = (folder: any, name: string) => {
+    if (folder && game.folders?.get(folder.id)) return;
+    const kept = created.filter(id => game.folders?.get(id));
+    throw new Error(`The folder '${name}' is no longer in the world. Send the request again.${keptFoldersText(kept)}`);
+  };
+  for (const step of plan) {
+    if (step.existingId) {
+      current = game.folders?.get(step.existingId);
+      assertInWorld(current, step.name);
+      continue;
+    }
+    if (current) assertInWorld(current, current.name);
+    try {
+      const folderData: any = { name: step.name, type: data.folderType };
+      if (current) folderData.folder = current.id;
+      const made: any = await Folder.create(folderData);
+      if (!made) throw new Error("Foundry made no folder");
+      current = made;
+      created.push(made.id);
+    } catch (error) {
+      throw new Error(`Could not make the folder '${step.name}': ${(error as Error).message}.${keptFoldersText(created)}`);
+    }
+  }
+
+  return { ...folderReply(current), path: segments.join("/"), created };
+}
+
 router.addRoute({
   actionType: "create-folder",
   handler: async (data, context) => {
@@ -364,6 +497,21 @@ router.addRoute({
         assertGM(user, "create folders");
       }
 
+      if (data.path !== undefined && data.path !== null) {
+        socketManager?.send({
+          type: "create-folder-result",
+          requestId: data.requestId,
+          data: await createFolderPath(data)
+        });
+        return;
+      }
+
+      // A request with the `folderId` of a folder that exists makes no folder, thus it needs no name.
+      const hasName = data.name !== undefined && data.name !== null && data.name !== "";
+      if (!hasName && !(data.folderId && game.folders?.get(data.folderId))) {
+        throw new Error("'name' or 'path' is required");
+      }
+
       const folderData: any = {
         name: data.name,
         type: data.folderType
@@ -372,7 +520,7 @@ router.addRoute({
       if (data.parentFolderId) {
         const parentFolder = game.folders?.get(data.parentFolderId);
         if (!parentFolder) {
-          throw new Error(`Parent folder not found with ID: ${data.parentFolderId}`);
+          throw new Error(`Parent folder not found: ${data.parentFolderId}`);
         }
         folderData.folder = data.parentFolderId;
       }
@@ -427,51 +575,70 @@ router.addRoute({
 
       const folder = game.folders?.get(data.folderId);
       if (!folder) {
-        throw new Error(`Folder not found with ID: ${data.folderId}`);
+        throw new Error(`Folder not found: ${data.folderId}`);
       }
 
       const deleteAll = data.deleteAll ?? false;
       let entitiesDeleted = 0;
       let foldersDeleted = 0;
 
-      // Helper function to recursively delete folders and count entities
-      const recursiveDelete = async (folderToDelete: any): Promise<{ entities: number, folders: number }> => {
-        let entityCount = 0;
-        let folderCount = 0;
-
-        // Get all child folders first
+      /**
+       * Foundry lets a folder of one class hold a subfolder of another: the sidebar
+       * refuses the drag, the document layer does not. Thus the whole tree is
+       * collected, contents and all, and authorized before anything is deleted.
+       */
+      const collectSubtree = (root: any): { node: any, contents: any[] }[] => {
         const allFolders = game.folders?.contents || [];
-        const childFolders = allFolders.filter(f => f.folder?.id === folderToDelete.id);
-
-        // Recursively delete child folders first
-        for (const childFolder of childFolders) {
-          const childCounts = await recursiveDelete(childFolder);
-          entityCount += childCounts.entities;
-          folderCount += childCounts.folders;
-        }
-
-        // Count and delete entities in this folder
-        const entitiesToDelete = folderToDelete.contents;
-        entityCount += entitiesToDelete.length;
-
-        for (const entity of entitiesToDelete) {
-          await entity.delete();
-        }
-
-        // Delete the folder itself
-        await folderToDelete.delete();
-        folderCount += 1;
-
-        return { entities: entityCount, folders: folderCount };
+        const ordered: { node: any, contents: any[] }[] = [];
+        const seen = new Set<string>();
+        const walk = (node: any) => {
+          if (!node?.id || seen.has(node.id)) return; // a parent loop must not recurse forever
+          seen.add(node.id);
+          for (const child of allFolders.filter(f => f.folder?.id === node.id)) walk(child);
+          ordered.push({ node, contents: [...(node.contents ?? [])] });
+        };
+        walk(root);
+        return ordered;
       };
 
       if (deleteAll) {
-        // Recursively delete the folder and all its contents
-        const counts = await recursiveDelete(folder);
-        entitiesDeleted = counts.entities;
-        foldersDeleted = counts.folders;
+        const subtree = collectSubtree(folder);
+
+        for (const { node, contents } of subtree) {
+          assertDocumentWriteAllowed({ documentName: node.type }, data, "delete");
+          for (const entity of contents) {
+            assertDocumentWriteAllowed(entity, data, "delete");
+          }
+        }
+
+        // Children come before their parent, thus a folder goes only when it is empty.
+        // A hook can refuse a delete: delete() then gives nothing and the document stays.
+        const notEmpty = new Set<string>();
+        let entitiesKept = 0;
+        for (const { node, contents } of subtree) {
+          let empty = !notEmpty.has(node.id);
+          for (const entity of contents) {
+            if (await entity.delete()) {
+              entitiesDeleted += 1;
+            } else {
+              entitiesKept += 1;
+              empty = false;
+            }
+          }
+          if (empty && await node.delete()) {
+            foldersDeleted += 1;
+          } else if (node.folder?.id) {
+            notEmpty.add(node.folder.id);
+          }
+        }
+
+        if (foldersDeleted < subtree.length) {
+          throw new Error(
+            `Foundry refused a delete. ${entitiesDeleted} entities and ${foldersDeleted} folders are deleted. ` +
+            `${entitiesKept} entities and ${subtree.length - foldersDeleted} folders stay.`
+          );
+        }
       } else {
-        // Check if folder has any contents (entities or child folders) and refuse to delete if it does
         const allFolders = game.folders?.contents || [];
         const childFolders = allFolders.filter(f => f.folder?.id === folder.id);
 
@@ -483,8 +650,9 @@ router.addRoute({
           throw new Error(`Folder contains ${childFolders.length} child folders. Use deleteAll=true to delete them or move them first.`);
         }
 
-        // Delete the empty folder
-        await folder.delete();
+        if (!(await folder.delete())) {
+          throw new Error("Foundry refused the delete of the folder");
+        }
         foldersDeleted = 1;
       }
 
@@ -522,25 +690,24 @@ router.addRoute({
 
       let contents = [];
 
+      if (typeof data.path !== "string" || !data.path) {
+        throw new Error("'path' is required (a 'Compendium.' or a 'Folder.' path)");
+      }
+
       if (data.path.startsWith("Compendium.")) {
-        // Handle compendium path
         const pack = game.packs.get(data.path.replace("Compendium.", ""));
-        if (!pack) {
+        if (!pack || !isPackVisible(pack, user)) {
           throw new Error(`Compendium not found: ${data.path}`);
         }
 
-        // Get the index if not already loaded
         const index = await pack.getIndex();
 
-        // Return entries from the index
         contents = index.contents.map(entry => {
           return {
             ...entry
           };
         });
       } else {
-        // Handle folder path
-        // Extract folder ID from path like "Folder.abcdef12345"
         const folderMatch = data.path.match(/Folder\.([a-zA-Z0-9]+)/);
         if (!folderMatch) {
           throw new Error(`Invalid folder path: ${data.path}`);
@@ -553,10 +720,8 @@ router.addRoute({
           throw new Error(`Folder not found: ${data.path}`);
         }
 
-        // Get entities in folder
         let folderEntities = folder.contents;
 
-        // Filter by permission if userId provided
         if (user) {
           folderEntities = folderEntities.filter((entity: any) => hasPermission(entity, user, "LIMITED"));
         }

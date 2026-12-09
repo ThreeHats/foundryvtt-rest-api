@@ -1,7 +1,6 @@
 /**
- * Interactive session manager for the Foundry module side.
- * Manages interactive sessions: keeps sheets rendered, observes mutations,
- * captures frames via html-to-image, and dispatches input events.
+ * Interactive sheet sessions: keeps a sheet rendered, observes mutations, captures
+ * frames with html-to-image, and dispatches input events back into it.
  */
 import { toJpeg } from "html-to-image";
 import { ModuleLogger } from "../../utils/logger";
@@ -23,17 +22,27 @@ export interface ActiveInteractiveSession {
     throttleTimer: ReturnType<typeof setTimeout> | null;
     capturing: boolean;          // true while a capture is in flight
     inputDebounceTimer: ReturnType<typeof setTimeout> | null;
-    inputDebounceResolvers: Array<(frame: { imageData: string; width: number; height: number } | null) => void>;
+    inputDebounceResolvers: Array<{
+        resolve: (frame: { imageData: string; width: number; height: number } | null) => void;
+        reject: (error: unknown) => void;
+    }>;
     cleanupStyles: (() => void) | null;
 }
 
-const activeSessions = new Map<string, ActiveInteractiveSession>();
+/** What the sessions of one sheet share. The last session to end closes or restores the sheet. */
+interface SheetHold {
+    sessions: Set<ActiveInteractiveSession>;
+    /** False when the GM had the sheet open before the first session. */
+    closeOnEnd: boolean;
+    pinnedElement: HTMLElement | null;
+    restoreElement: (() => void) | null;
+}
 
-/**
- * Compute the full bounding box of an element including all descendants.
- * getBoundingClientRect() on the parent doesn't include absolutely
- * positioned children (like tabs at left:100%).
- */
+const activeSessions = new Map<string, ActiveInteractiveSession>();
+const sheetHolds = new Map<any, SheetHold>();
+
+/** getBoundingClientRect() on the parent misses absolutely positioned children,
+ * such as a vertical tab at left:100%. */
 export function getFullBoundingBox(el: HTMLElement): { width: number; height: number } {
     const parentRect = el.getBoundingClientRect();
     let minX = parentRect.left;
@@ -57,9 +66,57 @@ export function getFullBoundingBox(el: HTMLElement): { width: number; height: nu
     };
 }
 
+/** The scale is the pixel ratio: a large value asks the GM browser for a very large canvas.
+ * A small value has no low limit: it gives a small image. */
+export function clampCaptureOptions(
+    quality: unknown,
+    scale: unknown,
+    defaultQuality: number
+): { quality: number; scale: number } {
+    const q = quality === undefined || quality === null ? NaN : Number(quality);
+    const s = Number(scale);
+    return {
+        quality: Number.isFinite(q) ? Math.min(1, Math.max(0, q)) : defaultQuality,
+        scale: Number.isFinite(s) && s > 0 ? Math.min(4, s) : 1,
+    };
+}
+
+const PINNED_STYLE: Record<string, string> = {
+    position: 'absolute',
+    top: '0',
+    left: '0',
+    overflow: 'visible',
+    width: 'auto',
+    height: 'auto',
+    maxWidth: 'none',
+    maxHeight: 'none',
+    transform: 'none',
+};
+
 /**
- * Wait for any in-flight capture to finish (polls every 50ms, max 5s).
+ * Absolute positioning stops the reposition flash and keeps the DOM layout equal
+ * to the captured image. The input coordinate mapping depends on that.
  */
+function pinForCapture(el: HTMLElement): () => void {
+    const style = el.style as unknown as Record<string, string>;
+    const saved: Record<string, string> = {};
+    for (const [key, value] of Object.entries(PINNED_STYLE)) {
+        saved[key] = style[key];
+        style[key] = value;
+    }
+    return () => {
+        for (const key of Object.keys(saved)) style[key] = saved[key] ?? '';
+    };
+}
+
+/** One pin for each element: a second pin would save the pinned values as the original ones. */
+function pinSheet(sheet: any, el: HTMLElement): void {
+    const hold = sheetHolds.get(sheet);
+    if (!hold || hold.pinnedElement === el) return;
+    hold.pinnedElement = el;
+    hold.restoreElement = pinForCapture(el);
+}
+
 async function waitForCapture(session: ActiveInteractiveSession, maxWaitMs = 5000): Promise<void> {
     const start = Date.now();
     while (session.capturing && Date.now() - start < maxWaitMs) {
@@ -67,12 +124,14 @@ async function waitForCapture(session: ActiveInteractiveSession, maxWaitMs = 500
     }
 }
 
-/**
- * Capture a frame from the sheet element.
- * If skipIfBusy is true, returns null when a capture is in flight (for mutation frames).
- * Otherwise waits for the in-flight capture to finish first (for input frames).
- */
-export async function captureFrame(session: ActiveInteractiveSession, skipIfBusy = false): Promise<{
+/** With skipIfBusy, a capture already in flight returns null (mutation frames).
+ * Without it, the call waits for that capture to finish first (input frames).
+ * `override` sets the quality and scale of this capture only. */
+export async function captureFrame(
+    session: ActiveInteractiveSession,
+    skipIfBusy = false,
+    override?: { quality: number; scale: number }
+): Promise<{
     imageData: string;
     width: number;
     height: number;
@@ -82,24 +141,16 @@ export async function captureFrame(session: ActiveInteractiveSession, skipIfBusy
         await waitForCapture(session);
     }
     session.capturing = true;
+    const quality = override?.quality ?? session.quality;
+    const scale = override?.scale ?? session.scale;
 
     try {
-        // Re-acquire element — Foundry v13 re-renders may replace the DOM node
+        // A v13 re-render can replace the DOM node.
         const currentEl = getSheetElement(session.sheet);
         if (currentEl && currentEl !== session.sheetElement) {
-            // Element was replaced by a re-render — update reference and re-apply styles
             session.sheetElement = currentEl;
-            currentEl.style.position = 'absolute';
-            currentEl.style.top = '0';
-            currentEl.style.left = '0';
-            currentEl.style.overflow = 'visible';
-            currentEl.style.width = 'auto';
-            currentEl.style.height = 'auto';
-            currentEl.style.maxWidth = 'none';
-            currentEl.style.maxHeight = 'none';
-            currentEl.style.transform = 'none';
+            pinSheet(session.sheet, currentEl);
 
-            // Re-attach MutationObserver to new element
             session.observer.disconnect();
             session.observer.observe(currentEl, {
                 childList: true,
@@ -108,11 +159,10 @@ export async function captureFrame(session: ActiveInteractiveSession, skipIfBusy
                 characterData: true,
             });
 
-            // Re-inline document styles into the new element
             if (session.cleanupStyles) session.cleanupStyles();
             session.cleanupStyles = await inlineDocumentStyles(currentEl);
 
-            // Let styles settle after re-render
+            // Let the styles settle.
             await new Promise<void>(r => setTimeout(r, 50));
         }
 
@@ -122,8 +172,8 @@ export async function captureFrame(session: ActiveInteractiveSession, skipIfBusy
         const captureHeight = Math.max(el.offsetHeight, el.scrollHeight, fullBox.height);
 
         const imageData = await toJpeg(el, {
-            quality: session.quality,
-            pixelRatio: session.scale,
+            quality,
+            pixelRatio: scale,
             cacheBust: true,
             width: captureWidth,
             height: captureHeight,
@@ -131,17 +181,14 @@ export async function captureFrame(session: ActiveInteractiveSession, skipIfBusy
 
         return {
             imageData,
-            width: Math.round(captureWidth * session.scale),
-            height: Math.round(captureHeight * session.scale),
+            width: Math.round(captureWidth * scale),
+            height: Math.round(captureHeight * scale),
         };
     } finally {
         session.capturing = false;
     }
 }
 
-/**
- * Start an interactive sheet session.
- */
 export async function startSession(
     sessionId: string,
     actor: any,
@@ -153,37 +200,23 @@ export async function startSession(
         return null;
     }
 
-    const quality = options.quality ?? 0.7;
-    const scale = options.scale ?? 1;
+    const { quality, scale } = clampCaptureOptions(options.quality, options.scale, 0.7);
 
     const sheet = actor.sheet;
     if (!sheet) {
         throw new Error("Actor has no sheet");
     }
+    // An actor has one sheet object, thus the sessions for one actor share it.
+    let hold = sheetHolds.get(sheet);
+    if (!hold) {
+        hold = { sessions: new Set(), closeOnEnd: sheet.rendered !== true, pinnedElement: null, restoreElement: null };
+        sheetHolds.set(sheet, hold);
+    }
 
-    const element = await renderAndWaitForElement(sheet);
-
-    // Keep the sheet visible at a known position.
-    // This avoids flashing from position toggling and ensures the DOM layout
-    // always matches the captured image for coordinate mapping.
-    element.style.position = 'absolute';
-    element.style.top = '0';
-    element.style.left = '0';
-    element.style.overflow = 'visible';
-    element.style.width = 'auto';
-    element.style.height = 'auto';
-    element.style.maxWidth = 'none';
-    element.style.maxHeight = 'none';
-    element.style.transform = 'none';
-
-    // Inline document stylesheets into the element so html-to-image
-    // can capture font icons and system styles (it can't fetch relative URLs)
-    const cleanupStyles = await inlineDocumentStyles(element);
-
-    const session: ActiveInteractiveSession = {
+    const newSession: ActiveInteractiveSession = {
         sessionId,
         sheet,
-        sheetElement: element,
+        sheetElement: null as unknown as HTMLElement,
         observer: null as any,
         quality,
         scale,
@@ -195,82 +228,112 @@ export async function startSession(
         capturing: false,
         inputDebounceTimer: null,
         inputDebounceResolvers: [],
-        cleanupStyles,
+        cleanupStyles: null,
+    };
+    // In the map before the first await, so that an end request can find the session.
+    activeSessions.set(sessionId, newSession);
+    hold.sessions.add(newSession);
+    const stopIfEnded = () => {
+        if (newSession.state === 'closing') throw new Error(`Session ${sessionId} ended before it started`);
     };
 
-    // Only set up MutationObserver if the consumer opted in to mutation frames.
-    // Without this, frames are only sent in response to explicit interactive-input messages.
-    let observer: MutationObserver;
-    if (options.subscribeMutations) {
-        observer = new MutationObserver(() => {
-            if (session.state !== 'active') return;
-            if (session.inputDebounceTimer) return;
+    try {
+        const element = await renderAndWaitForElement(sheet);
+        stopIfEnded();
+        newSession.sheetElement = element;
+        pinSheet(sheet, element);
 
-            session.pendingFrame = true;
+        // html-to-image cannot fetch relative URLs, so inline the stylesheets to keep
+        // font icons and system styles.
+        newSession.cleanupStyles = await inlineDocumentStyles(element);
+        stopIfEnded();
 
-            if (session.throttleTimer) return;
+        // Without mutation frames, frames go out only in reply to interactive-input.
+        let observer: MutationObserver;
+        if (options.subscribeMutations) {
+            observer = new MutationObserver(() => {
+                if (newSession.state !== 'active') return;
+                if (newSession.inputDebounceTimer) return;
 
-            const now = Date.now();
-            const timeSinceLast = now - session.lastFrameTime;
-            const delay = Math.max(0, session.frameThrottle - timeSinceLast);
+                newSession.pendingFrame = true;
 
-            session.throttleTimer = setTimeout(async () => {
-                session.throttleTimer = null;
-                if (!session.pendingFrame || session.state !== 'active') return;
-                if (session.inputDebounceTimer) return;
-                session.pendingFrame = false;
+                if (newSession.throttleTimer) return;
 
-                try {
-                    const frame = await captureFrame(session, true);
-                    if (!frame) return;
-                    session.lastFrameTime = Date.now();
-                    sendMessage({
-                        type: "interactive-frame",
-                        sessionId,
-                        imageData: frame.imageData,
-                        mimeType: 'image/jpeg',
-                        width: frame.width,
-                        height: frame.height,
-                        trigger: 'mutation',
-                    });
-                } catch (err) {
-                    ModuleLogger.error(`Error capturing mutation frame for session ${sessionId}:`, err);
-                }
-            }, delay);
-        });
+                const now = Date.now();
+                const timeSinceLast = now - newSession.lastFrameTime;
+                const delay = Math.max(0, newSession.frameThrottle - timeSinceLast);
 
-        observer.observe(element, {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            characterData: true,
-        });
-    } else {
-        // No-op observer — nothing to observe, nothing to disconnect
-        observer = new MutationObserver(() => {});
+                newSession.throttleTimer = setTimeout(async () => {
+                    newSession.throttleTimer = null;
+                    if (!newSession.pendingFrame || newSession.state !== 'active') return;
+                    if (newSession.inputDebounceTimer) return;
+                    newSession.pendingFrame = false;
+
+                    try {
+                        const frame = await captureFrame(newSession, true);
+                        if (!frame) return;
+                        newSession.lastFrameTime = Date.now();
+                        sendMessage({
+                            type: "interactive-frame",
+                            sessionId,
+                            imageData: frame.imageData,
+                            mimeType: 'image/jpeg',
+                            width: frame.width,
+                            height: frame.height,
+                            trigger: 'mutation',
+                        });
+                    } catch (err) {
+                        ModuleLogger.error(`Error capturing mutation frame for session ${sessionId}:`, err);
+                    }
+                }, delay);
+            });
+
+            observer.observe(element, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                characterData: true,
+            });
+        } else {
+            // A no-op observer keeps the teardown path uniform.
+            observer = new MutationObserver(() => {});
+        }
+
+        newSession.observer = observer;
+
+        const initialFrame = await captureFrame(newSession);
+        if (!initialFrame) {
+            throw new Error("Could not capture the first frame");
+        }
+        stopIfEnded();
+        newSession.lastFrameTime = Date.now();
+        newSession.state = 'active';
+
+        ModuleLogger.info(`Interactive session ${sessionId} started: ${initialFrame.width}x${initialFrame.height}`);
+        return initialFrame;
+    } catch (err) {
+        newSession.state = 'closing';
+        releaseSession(newSession);
+        throw err;
     }
-
-    session.observer = observer;
-
-    // Capture initial frame
-    const initialFrame = await captureFrame(session);
-    if (!initialFrame) {
-        throw new Error("Failed to capture initial frame");
-    }
-    session.lastFrameTime = Date.now();
-    session.state = 'active';
-
-    activeSessions.set(sessionId, session);
-
-    ModuleLogger.info(`Interactive session ${sessionId} started: ${initialFrame.width}x${initialFrame.height}`);
-    return initialFrame;
 }
 
-/**
- * Handle input for an active session and return a new frame.
- * Debounces captures — rapid inputs share one capture taken 300ms after
- * the last input settles, giving transitions time to complete.
- */
+/** Safe to call two times: a start that stops late releases its session again. */
+function releaseSession(session: ActiveInteractiveSession): void {
+    session.observer?.disconnect();
+    session.cleanupStyles?.();
+    session.cleanupStyles = null;
+    const hold = sheetHolds.get(session.sheet);
+    if (hold?.sessions.delete(session) && hold.sessions.size === 0) {
+        sheetHolds.delete(session.sheet);
+        if (hold.closeOnEnd) closeSheet(session.sheet);
+        else hold.restoreElement?.();
+    }
+    if (activeSessions.get(session.sessionId) === session) activeSessions.delete(session.sessionId);
+}
+
+/** Captures are debounced: fast inputs share one capture, taken 100 ms after the
+ * last input, so transitions can finish. */
 export async function handleInput(
     sessionId: string,
     inputData: any
@@ -280,14 +343,11 @@ export async function handleInput(
         return null;
     }
 
-    // Dispatch the input event — await async actions (e.g. changeTab re-render)
+    // Await async actions such as a changeTab re-render.
     await dispatchInput(session.sheetElement, inputData, session.sheet);
 
-    // Debounce the capture — 100ms for responsiveness.
-    // Async actions like changeTab already awaited above,
-    // so the DOM should be ready.
-    return new Promise(resolve => {
-        session.inputDebounceResolvers.push(resolve);
+    return new Promise((resolve, reject) => {
+        session.inputDebounceResolvers.push({ resolve, reject });
 
         if (session.inputDebounceTimer) {
             clearTimeout(session.inputDebounceTimer);
@@ -297,27 +357,35 @@ export async function handleInput(
             session.inputDebounceTimer = null;
             const resolvers = session.inputDebounceResolvers.splice(0);
 
-            const frame = await captureFrame(session);
-            if (frame) {
-                session.lastFrameTime = Date.now();
-                session.pendingFrame = false;
-            }
-
-            for (const r of resolvers) {
-                r(frame);
+            // Every waiter must settle, or the relay requests behind them hang
+            // until they time out.
+            try {
+                const frame = await captureFrame(session);
+                if (frame) {
+                    session.lastFrameTime = Date.now();
+                    session.pendingFrame = false;
+                }
+                for (const r of resolvers) {
+                    r.resolve(frame);
+                }
+            } catch (err) {
+                ModuleLogger.error(`Error capturing input frame for session ${sessionId}:`, err);
+                for (const r of resolvers) {
+                    r.reject(err);
+                }
             }
         }, 100);
     });
 }
 
-/**
- * End an active session.
- */
 export function endSession(sessionId: string): boolean {
     const session = activeSessions.get(sessionId);
-    if (!session) return false;
-
+    if (!session || session.state === 'closing') return false;
+    const preparing = session.state === 'preparing';
     session.state = 'closing';
+    ModuleLogger.info(`Interactive session ${sessionId} ended`);
+    // startSession reads the mark after its current step, then releases the session.
+    if (preparing) return true;
 
     if (session.throttleTimer) {
         clearTimeout(session.throttleTimer);
@@ -326,31 +394,41 @@ export function endSession(sessionId: string): boolean {
     if (session.inputDebounceTimer) {
         clearTimeout(session.inputDebounceTimer);
         session.inputDebounceTimer = null;
-        for (const r of session.inputDebounceResolvers) r(null);
+        for (const r of session.inputDebounceResolvers) r.resolve(null);
         session.inputDebounceResolvers = [];
     }
 
-    session.observer.disconnect();
-    if (session.cleanupStyles) session.cleanupStyles();
-    closeSheet(session.sheet);
-
-    activeSessions.delete(sessionId);
-    ModuleLogger.info(`Interactive session ${sessionId} ended`);
+    releaseSession(session);
     return true;
 }
 
-/**
- * Get an active session by ID.
- */
-export function getSession(sessionId: string): ActiveInteractiveSession | undefined {
-    return activeSessions.get(sessionId);
+/** For a socket close: the relay drops its sessions and sends no end message. */
+export function endAllSessions(): void {
+    for (const sessionId of Array.from(activeSessions.keys())) endSession(sessionId);
+}
+
+export function hasSession(sessionId: string): boolean {
+    return activeSessions.has(sessionId);
+}
+
+/** True for a session in each state, also while it prepares. */
+export function isSheetInSession(sheet: any): boolean {
+    return sheetHolds.has(sheet);
 }
 
 /**
- * Find an active session that has a given sheet open.
- * Used by the screenshot router to reuse an existing session's element
- * instead of rendering/repositioning a new sheet.
+ * For a caller that opened the sheet and must close it. With a session on the
+ * sheet, the last session closes it, and the result is true.
  */
+export function leaveSheetToSessions(sheet: any): boolean {
+    const hold = sheetHolds.get(sheet);
+    if (!hold) return false;
+    hold.closeOnEnd = true;
+    return true;
+}
+
+/** Lets the screenshot router reuse a live session's element instead of rendering
+ * and repositioning a second sheet. */
 export function getSessionForSheet(sheet: any): ActiveInteractiveSession | undefined {
     for (const session of activeSessions.values()) {
         if (session.sheet === sheet && session.state === 'active') {
@@ -358,13 +436,4 @@ export function getSessionForSheet(sheet: any): ActiveInteractiveSession | undef
         }
     }
     return undefined;
-}
-
-/**
- * End all active sessions (e.g., on disconnect).
- */
-export function endAllSessions(): void {
-    for (const sessionId of activeSessions.keys()) {
-        endSession(sessionId);
-    }
 }
