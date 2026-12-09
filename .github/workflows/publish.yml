@@ -7,22 +7,18 @@ on:
 
 permissions:
   contents: write
-  discussions: write
-  packages: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: latest
 
       - name: Setup node
         uses: actions/setup-node@v4
@@ -32,6 +28,11 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      # Gate the release: a failing suite must stop the job before anything
+      # reaches the Foundry package registry.
+      - name: Run tests
+        run: pnpm test
 
       - name: Extract tag version number
         id: get_version
@@ -57,29 +58,6 @@ jobs:
           echo -e "${FORMATTED_NOTES}" >> $GITHUB_ENV
           echo "EOF" >> $GITHUB_ENV
 
-      # Bump version in source files and push back to main
-      - name: Update version
-        run: |
-          VERSION=${{ steps.get_version.outputs.version }}
-          echo "Updating version to $VERSION"
-
-          git checkout main
-          git pull origin main
-
-          jq --arg v "$VERSION" '.version = $v' package.json > package.tmp.json && mv package.tmp.json package.json
-          jq --arg v "$VERSION" '.version = $v' src/module.json > src/module.tmp.json && mv src/module.tmp.json src/module.json
-
-          git config --global user.name 'github-actions[bot]'
-          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
-
-          git add package.json src/module.json
-          if git diff --cached --quiet; then
-            echo "Version already up to date, skipping commit"
-          else
-            git commit -m "bump version to $VERSION [skip ci]"
-            git push origin main
-          fi
-
       - name: Run Vite build
         env:
           MODULE_VERSION: ${{steps.get_version.outputs.version-without-v}}
@@ -89,7 +67,7 @@ jobs:
 
       - name: Create zip archive
         working-directory: dist
-        run: zip -r ./module.zip module.json styles/ scripts/ templates/ languages/
+        run: zip -r ./module.zip module.json styles/ scripts/ languages/
 
       - name: Create GitHub Release
         id: create_version_release
