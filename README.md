@@ -26,7 +26,7 @@ This module holds a WebSocket connection from your Foundry world to a relay serv
 
 ### 1. Install the module
 
-Add this manifest URL in Foundry VTT (Settings → Add-on Modules → Install Module):
+On the Foundry setup screen, open **Add-on Modules**, click **Install Module**, and paste this manifest URL:
 
 ```
 https://github.com/ThreeHats/foundryvtt-rest-api/releases/latest/download/module.json

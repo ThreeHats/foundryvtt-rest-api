@@ -17,7 +17,7 @@ All notable changes to the FoundryVTT REST API module are documented here.
 - `download-file` and `upload-file` refuse more paths, and `upload-file` refuses the source `public`. Read [Security](#security).
 - A player-bound request is a request for a Foundry user who is not a GM. These requests have new rules for rolls, chat, document writes, scene reads, encounters, the dnd5e rolls, `give`, scene renders and sheets. Read [Changed](#changed) and [Security](#security).
 - On dnd5e 5.x, the dnd5e roll actions make a chat card by default. Send `createChatMessage: false` to get no card. Read [Changed](#changed).
-- The dnd5e `use-*` actions do not start the template placement. Send `placeTemplate` to make the template. Read [Changed](#changed).
+- The dnd5e `use-*` actions do not start the template placement. Send `placeTemplate` to make the template. The key then also needs the `canvas:write` scope. Read [Changed](#changed).
 
 ### Breaking Changes
 
