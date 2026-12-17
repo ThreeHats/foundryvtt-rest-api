@@ -298,3 +298,15 @@ test('a top-level credential key is redacted, ordinary data is not', async () =>
   expect(world['foundry-rest-api.connectionToken']).toBe('[redacted]');
   expect(world['core.moduleConfiguration']).toEqual({ 'some-module': true });
 });
+
+test('the token of each world pairing is redacted', async () => {
+  (game.settings as any).storage = worldStorage({
+    'foundry-rest-api.worldPairings': { 'fvtt_abc/my-world': { token: 'secret', relayUrl: 'wss://relay.example.com' } },
+  });
+
+  const world = (await exportEnvironment()).settings.world;
+
+  expect(world['foundry-rest-api.worldPairings']).toEqual({
+    'fvtt_abc/my-world': { token: '[redacted]', relayUrl: 'wss://relay.example.com' },
+  });
+});

@@ -13,7 +13,7 @@ jest.mock('../src/ts/utils/connectionDialog', () => ({
 }));
 
 setupFoundryGlobals({
-  game: { settings: { get: jest.fn().mockReturnValue(30), set: jest.fn() } },
+  game: { settings: { get: jest.fn().mockReturnValue(30), set: jest.fn() }, world: { id: 'world-1' } },
   globals: {
     ui: { notifications: { info: jest.fn(), warn: jest.fn(), error: jest.fn() } },
     ChatMessage: { create: jest.fn() },
@@ -815,7 +815,11 @@ describe('auth timeout keeps the token', () => {
     mgr.disconnect();
   });
 
-  test('1008 Authentication failed still clears the token', async () => {
+  test('1008 Authentication failed clears the token of this world only', async () => {
+    const other = { token: 'other', relayUrl: 'wss://relay.test' };
+    const pairings = { 'client-1/world-1': { token: 'token', relayUrl: 'wss://relay.test' }, 'client-2/world-2': other };
+    const get = (global as any).game.settings.get as jest.Mock;
+    get.mockImplementation((_m: string, key: string) => (key === 'worldPairings' ? pairings : 30));
     const mgr = makeManager();
     const reconnect = jest.spyOn(mgr as any, 'scheduleReconnect').mockImplementation(() => {});
     (mgr as any).onOpen({});
@@ -824,7 +828,11 @@ describe('auth timeout keeps the token', () => {
     await new Promise(r => setImmediate(r));
 
     expect(reconnect).not.toHaveBeenCalled();
-    expect((global as any).game.settings.set).toHaveBeenCalledWith('foundry-rest-api', 'connectionToken', '');
+    const writes = (global as any).game.settings.set.mock.calls;
+    expect(writes).toEqual([
+      ['foundry-rest-api', 'worldPairings', { 'client-1/world-1': { token: '', relayUrl: '' }, 'client-2/world-2': other }],
+    ]);
+    get.mockReset().mockReturnValue(30);
     mgr.disconnect();
   });
 });

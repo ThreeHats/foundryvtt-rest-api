@@ -28,8 +28,10 @@ export const SETTINGS = {
     // secret lives there and the world keeps only non-secret pointers.
     CLIENT_ID: "clientId",
     PAIRED_RELAY_URL: "pairedRelayUrl",
-    CONNECTION_TOKEN: "connectionToken",  // client scope: the secret
-    TOKEN_RELAY_URL: "tokenRelayUrl",     // client scope: the one relay this token may reach
+    // Client scope. utils/pairingStore owns these three.
+    WORLD_PAIRINGS: "worldPairings",      // clientId/worldId -> the token and the one relay it may reach
+    CONNECTION_TOKEN: "connectionToken",  // the single slot of 4.0.0 and earlier, and of a headless session
+    TOKEN_RELAY_URL: "tokenRelayUrl",     // the relay pin of that slot
     SERVER_FINGERPRINT: "serverFingerprint",
 
     CODE_EXECUTION_PERMISSION: "codeExecutionPermission",
@@ -89,11 +91,20 @@ export const SETTINGS = {
         },
 
         /**
-         * The module's only secret, so the scope MUST stay "client": that scope
-         * lives in browser localStorage and Foundry never broadcasts it (v13
+         * The tokens are the module's only secret, so the scope MUST stay "client",
+         * here and for the single slot below: that scope lives in browser
+         * localStorage and Foundry never broadcasts it (v13
          * client/helpers/client-settings.mjs:42-46). It is per-device and absent
-         * from the world database, thus players cannot read it.
+         * from the world database, thus players cannot read it. Every world at
+         * one Foundry address shares it, thus the key names the world.
          */
+        [SETTINGS.WORLD_PAIRINGS]: {
+            scope: "client",
+            config: false,
+            type: Object,
+            default: {}
+        },
+
         [SETTINGS.CONNECTION_TOKEN]: {
             scope: "client",
             config: false,

@@ -13,6 +13,7 @@ jest.mock('../src/ts/constants', () => ({
   SETTINGS: {
     WS_RELAY_URL: 'wsRelayUrl',
     PAIRED_RELAY_URL: 'pairedRelayUrl',
+    WORLD_PAIRINGS: 'worldPairings',
     CONNECTION_TOKEN: 'connectionToken',
     TOKEN_RELAY_URL: 'tokenRelayUrl',
     CLIENT_ID: 'clientId',
@@ -32,13 +33,14 @@ jest.mock('../src/ts/network/webSocketManager', () => ({
   WebSocketManager: { getInstance: mockGetInstance },
 }));
 
-function setSettings(vals: Record<string, string>) {
+function setSettings(vals: Record<string, any>) {
   (global as any).game.settings.get = jest.fn((_m: string, key: string) => vals[key] ?? '');
 }
 
 function setupGlobals() {
   (global as any).game = {
     settings: { get: jest.fn(() => ''), set: jest.fn(async () => {}) },
+    world: { id: 'world-1' },
     modules: { get: jest.fn(() => ({})) },
   };
   (global as any).ui = { notifications: { warn: jest.fn(), error: jest.fn(), info: jest.fn() } };
@@ -141,6 +143,25 @@ describe('initializeWebSocket URL pinning', () => {
     expect(mockGetInstance).toHaveBeenCalledWith(
       'wss://relay.example.com', 'tok', 'cid'
     );
+    expect(mockConnect).toHaveBeenCalled();
+  });
+
+  test('connects with the pairing of this world, and not with the single slot', () => {
+    setSettings({
+      wsRelayUrl: 'wss://relay.example.com',
+      pairedRelayUrl: 'wss://relay.example.com',
+      worldPairings: {
+        'cid/world-1': { token: 'mine', relayUrl: 'wss://relay.example.com' },
+        'cid/world-2': { token: 'theirs', relayUrl: 'wss://relay.example.com' },
+      },
+      connectionToken: 'old',
+      tokenRelayUrl: 'wss://old.example.com',
+      clientId: 'cid',
+    });
+
+    initializeWebSocket();
+
+    expect(mockGetInstance).toHaveBeenCalledWith('wss://relay.example.com', 'mine', 'cid');
     expect(mockConnect).toHaveBeenCalled();
   });
 

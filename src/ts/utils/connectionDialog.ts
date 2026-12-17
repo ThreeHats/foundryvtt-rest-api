@@ -5,9 +5,10 @@ import {
 } from "../constants";
 import type { FoundryRestApi } from "../types";
 import { ModuleLogger } from "./logger";
-import { DV2 } from "./dialog";
+import { DV2, dialogInputValue } from "./dialog";
 import { escapeHtml } from "./html";
 import { normalizeRelayUrl, relayUrlChangedSincePairing } from "./relayUrl";
+import { readPairing, removePairing, writePairing } from "./pairingStore";
 import { isPlaintextToPublicHost, PLAINTEXT_PUBLIC_HOST_MESSAGE } from "./localHost";
 
 // ui.notifications renders its message as HTML: raw on v12, allowlist-cleaned on
@@ -86,10 +87,9 @@ async function exchangePairingCode(httpUrl: string, relayUrl: string, code: stri
     if (storedUrl !== (game.settings.get(moduleId, SETTINGS.WS_RELAY_URL) as string)) {
       await game.settings.set(moduleId, SETTINGS.WS_RELAY_URL, storedUrl);
     }
-    await game.settings.set(moduleId, SETTINGS.CONNECTION_TOKEN, data.token);
-    // Client scope, thus only this browser writes it: the pin that decides where
-    // the token above may go.
-    await game.settings.set(moduleId, SETTINGS.TOKEN_RELAY_URL, storedUrl);
+    // Client scope, thus only this browser writes it. The URL is the pin that
+    // decides where the token may go.
+    await writePairing(data.clientId, { token: data.token, relayUrl: storedUrl });
     await game.settings.set(moduleId, SETTINGS.CLIENT_ID, data.clientId);
     await game.settings.set(moduleId, SETTINGS.PAIRED_RELAY_URL, storedUrl);
     ui.notifications?.info(`Paired. Client ID: ${escapeHtml(data.clientId)}`);
@@ -134,8 +134,7 @@ async function resetRelayUrl(): Promise<void> {
   await game.settings.set(moduleId, SETTINGS.WS_RELAY_URL, DEFAULT_RELAY_URL);
   // A reset drops the whole pairing, world settings included. Unpair clears
   // only this browser's token.
-  await game.settings.set(moduleId, SETTINGS.CONNECTION_TOKEN, "");
-  await game.settings.set(moduleId, SETTINGS.TOKEN_RELAY_URL, "");
+  await removePairing((game.settings.get(moduleId, SETTINGS.CLIENT_ID) as string) || "");
   await game.settings.set(moduleId, SETTINGS.CLIENT_ID, "");
   await game.settings.set(moduleId, SETTINGS.PAIRED_RELAY_URL, "");
   ui.notifications?.info(`The relay URL is now ${DEFAULT_RELAY_URL}. Re-pair to connect.`);
@@ -156,11 +155,8 @@ async function promptForRelayUrl(currentUrl: string): Promise<string | null> {
         action: "save",
         label: "Save",
         default: true,
-        // The third argument is the DialogV2 instance. Its DOM is at `.element`.
-        callback: (_e: Event, _b: HTMLButtonElement, dialog: any) => {
-          const input = dialog?.element?.querySelector('#rest-api-relay-url-input') as HTMLInputElement;
-          return (input?.value || "").trim();
-        },
+        callback: (_e: Event, _b: HTMLButtonElement, dialog: any) =>
+          dialogInputValue(dialog, '#rest-api-relay-url-input'),
       },
       { action: "cancel", label: "Cancel" },
     ],
@@ -406,8 +402,7 @@ async function startPairingFlow(relayUrl: string): Promise<void> {
         label: 'Connect',
         default: true,
         callback: async (_e: Event, _b: HTMLButtonElement, dialog: any) => {
-          const input = dialog?.element?.querySelector('#rest-api-pairing-code-input') as HTMLInputElement;
-          const code = (input?.value || '').toUpperCase().trim();
+          const code = dialogInputValue(dialog, '#rest-api-pairing-code-input').toUpperCase();
           if (!code || code.length !== 6) {
             ui.notifications?.error("Enter the 6-character pairing code.");
             return;
@@ -437,10 +432,10 @@ async function unpair(): Promise<void> {
   });
   if (!confirmed) return;
 
-  const currentToken = (game.settings.get(moduleId, SETTINGS.CONNECTION_TOKEN) as string) || "";
+  const clientId = (game.settings.get(moduleId, SETTINGS.CLIENT_ID) as string) || "";
   // The token goes only to the pin of this browser, never to a world setting,
   // which an Assistant GM can write.
-  const relayUrl = (game.settings.get(moduleId, SETTINGS.TOKEN_RELAY_URL) as string) || "";
+  const { token: currentToken, relayUrl } = readPairing(clientId);
   // The relay closes the live socket with 4002 at the unpair. Close it first, or
   // the manager reports a rejected token and opens this dialog again.
   if (currentToken) (game.modules?.get(moduleId) as FoundryRestApi | undefined)?.socketManager?.disconnect();
@@ -477,8 +472,7 @@ async function unpair(): Promise<void> {
 
   // World settings (clientId, pairedRelayUrl) stay: other GMs still need them to
   // identify the world.
-  await game.settings.set(moduleId, SETTINGS.CONNECTION_TOKEN, "");
-  await game.settings.set(moduleId, SETTINGS.TOKEN_RELAY_URL, "");
+  await removePairing(clientId);
 
   ui.notifications?.info("This browser is unpaired. Reload the page to close the connection.");
 
@@ -500,11 +494,11 @@ function isFullGM(): boolean {
 export function openConnectionDialog(): void {
   if (!isFullGM()) return;
 
-  const currentToken = (game.settings.get(moduleId, SETTINGS.CONNECTION_TOKEN) as string) || "";
   const currentClientId = (game.settings.get(moduleId, SETTINGS.CLIENT_ID) as string) || "";
+  const { token: currentToken, relayUrl: pinnedUrl } = readPairing(currentClientId);
   // The pin of this browser decides whether the module connects, thus the dialog
   // reports it. The world value covers a browser paired before the pin existed.
-  const pairedUrl = (game.settings.get(moduleId, SETTINGS.TOKEN_RELAY_URL) as string)
+  const pairedUrl = pinnedUrl
     || (game.settings.get(moduleId, SETTINGS.PAIRED_RELAY_URL) as string)
     || "";
   const relayUrl = game.settings.get(moduleId, SETTINGS.WS_RELAY_URL) as string;
@@ -512,7 +506,7 @@ export function openConnectionDialog(): void {
   const urlIsValid = httpBaseFromWsUrl(relayUrl) !== null;
 
   const statusHtml = currentToken
-    ? `<span style="color:green;">Paired</span> (Client: <code>${escapeHtml(currentClientId || 'legacy')}</code>)`
+    ? `<span style="color:green;">Paired</span> (Client: <code>${escapeHtml(currentClientId)}</code>)`
     : `<span style="color:orange;">Not paired</span>`;
 
   const corruptedHtml = !urlIsValid

@@ -116,6 +116,7 @@ describe('the connection dialog for a plaintext public relay', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     dialogs = [];
+    delete settings.worldPairings;
     Object.assign(settings, {
       wsRelayUrl: 'ws://relay.example.com',
       connectionToken: 'tok',

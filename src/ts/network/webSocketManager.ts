@@ -9,6 +9,7 @@ import { openConnectionDialog } from "../utils/connectionDialog";
 import { escapeHtml } from "../utils/html";
 import { moduleNoticeFlags } from "../utils/moduleNotify";
 import { normalizeRelayUrl } from "../utils/relayUrl";
+import { rejectPairing } from "../utils/pairingStore";
 import { isPlaintextToPublicHost, PLAINTEXT_PUBLIC_HOST_MESSAGE } from "../utils/localHost";
 import { dropChunkedUploads } from "../utils/chunkedUpload";
 import { endAllSessions } from "./streaming/interactiveSession";
@@ -34,8 +35,9 @@ function atLeast(value: unknown, min: number): number {
 
 export class WebSocketManager {
   private url: string;
-  // A closure in sendAuth() holds the token. This class never keeps it in a field.
+  // The closures of these two hold the token. This class never keeps it in a field.
   private sendAuth: () => void;
+  private clearRefusedToken: () => Promise<void>;
   private socket: WebSocket | null = null;
   // Released by teardown but still closing. The relay counts it as this world's
   // connection until the close completes, so connect() must respect it.
@@ -92,6 +94,8 @@ export class WebSocketManager {
         }
       }
     };
+
+    this.clearRefusedToken = () => rejectPairing(clientId, capturedToken);
 
     ModuleLogger.info(`Created WebSocketManager with clientId: ${this.clientId}`);
 
@@ -616,11 +620,11 @@ export class WebSocketManager {
           { permanent: true } as any
         );
 
-        // Client-scope token only. Clearing the world settings would force every
-        // other GM of this world to pair again.
+        // The token of this world in this browser only. Clearing the world
+        // settings would force every other GM of this world to pair again.
         void (async () => {
           try {
-            await game.settings.set(moduleId, SETTINGS.CONNECTION_TOKEN, "");
+            await this.clearRefusedToken();
             ModuleLogger.info("Cleared invalid connection token from this browser's local storage.");
             openConnectionDialog();
           } catch (err) {

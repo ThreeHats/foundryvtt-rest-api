@@ -2,6 +2,13 @@
 
 All notable changes to the FoundryVTT REST API module are documented here.
 
+## [4.0.1] 2026-12-17
+
+### Fixed
+
+- **More than one world in one browser**. The module now keeps one pairing for each world. Before, all worlds at one Foundry address shared one pairing in the browser. With relay 4.0.0 or later, each change of world then needed a new pairing. A copy of a world needs its own pairing. After the update, pair each world one more time if the module asks for it.
+- **Connection menu on Foundry v12**. **Enter Code** and **Edit URL** now read the text that you enter. Before, **Enter Code** always asked for the code again, and **Edit URL** did not save.
+
 ## [4.0.0] 2026-12-09
 
 ### Migration to 4.0.0

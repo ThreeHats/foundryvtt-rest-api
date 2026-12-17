@@ -6,7 +6,7 @@ import { setupFoundryGlobals, loggerMock } from './helpers/foundry';
 
 jest.mock('../src/ts/utils/logger', () => loggerMock());
 
-const settings: Record<string, string> = {};
+const settings: Record<string, any> = {};
 let fetchImpl: (url: string, init?: any) => Promise<any>;
 const fetchMock = jest.fn((url: any, init?: any) => fetchImpl(String(url), init));
 let dialogs: any[] = [];
@@ -85,10 +85,10 @@ beforeEach(() => {
 describe('the relay URL that a pairing stores', () => {
   test('a relay reply for the same host and scheme does not replace the URL of the request', async () => {
     await pairWithReply('wss://relay.example.com', 'wss://relay.example.com/relay');
-    expect(settings.connectionToken).toBe('tok');
+    expect(settings.worldPairings?.['cid/world-1']?.token).toBe('tok');
     expect(settings.clientId).toBe('cid');
     expect(settings.wsRelayUrl).toBe('wss://relay.example.com');
-    expect(settings.tokenRelayUrl).toBe('wss://relay.example.com');
+    expect(settings.worldPairings?.['cid/world-1']?.relayUrl).toBe('wss://relay.example.com');
     expect(settings.pairedRelayUrl).toBe('wss://relay.example.com');
     expect(worldUrlWrites()).toHaveLength(0);
   });
@@ -96,14 +96,14 @@ describe('the relay URL that a pairing stores', () => {
   test('a relay behind a path prefix keeps the prefix', async () => {
     await pairWithReply('wss://example.com/foundry-relay', 'wss://example.com/relay');
     expect(settings.wsRelayUrl).toBe('wss://example.com/foundry-relay');
-    expect(settings.tokenRelayUrl).toBe('wss://example.com/foundry-relay');
+    expect(settings.worldPairings?.['cid/world-1']?.relayUrl).toBe('wss://example.com/foundry-relay');
     expect(settings.pairedRelayUrl).toBe('wss://example.com/foundry-relay');
   });
 
   test('a ws:// reply to a wss:// pairing keeps the URL of the request', async () => {
     await pairWithReply('wss://relay.example.com', 'ws://relay.example.com/relay');
-    expect(settings.connectionToken).toBe('tok');
-    expect(settings.tokenRelayUrl).toBe('wss://relay.example.com');
+    expect(settings.worldPairings?.['cid/world-1']?.token).toBe('tok');
+    expect(settings.worldPairings?.['cid/world-1']?.relayUrl).toBe('wss://relay.example.com');
     expect(settings.pairedRelayUrl).toBe('wss://relay.example.com');
     expect(settings.wsRelayUrl).toBe('wss://relay.example.com');
     expect(worldUrlWrites()).toHaveLength(0);
@@ -111,7 +111,7 @@ describe('the relay URL that a pairing stores', () => {
 
   test('a reply that names a different host keeps the URL of the request', async () => {
     await pairWithReply('wss://relay.example.com', 'wss://relay-internal:3010/relay');
-    expect(settings.tokenRelayUrl).toBe('wss://relay.example.com');
+    expect(settings.worldPairings?.['cid/world-1']?.relayUrl).toBe('wss://relay.example.com');
     expect(settings.pairedRelayUrl).toBe('wss://relay.example.com');
     expect(settings.wsRelayUrl).toBe('wss://relay.example.com');
   });
@@ -119,28 +119,59 @@ describe('the relay URL that a pairing stores', () => {
   test.each(['http://relay.example.com', 'javascript:alert(1)', 'not a url'])(
     'a reply of %s keeps the URL of the request', async (reply) => {
       await pairWithReply('wss://relay.example.com', reply);
-      expect(settings.tokenRelayUrl).toBe('wss://relay.example.com');
+      expect(settings.worldPairings?.['cid/world-1']?.relayUrl).toBe('wss://relay.example.com');
       expect(settings.wsRelayUrl).toBe('wss://relay.example.com');
     });
 
   test('a wss:// reply to a local ws:// pairing keeps the URL of the request', async () => {
     await pairWithReply('ws://localhost:3010', 'wss://localhost:3010/relay');
-    expect(settings.tokenRelayUrl).toBe('ws://localhost:3010');
+    expect(settings.worldPairings?.['cid/world-1']?.relayUrl).toBe('ws://localhost:3010');
     expect(settings.pairedRelayUrl).toBe('ws://localhost:3010');
   });
 
   test('a reply with no relayUrl stores the URL of the request as the pin', async () => {
     await pairWithReply('wss://relay.example.com', undefined);
-    expect(settings.tokenRelayUrl).toBe('wss://relay.example.com');
+    expect(settings.worldPairings?.['cid/world-1']?.relayUrl).toBe('wss://relay.example.com');
     expect(settings.pairedRelayUrl).toBe('wss://relay.example.com');
   });
 });
 
 test('the mismatch text names the pin of this browser, not the world', () => {
   Object.assign(settings, {
-    wsRelayUrl: 'wss://new.example.com', tokenRelayUrl: 'wss://old.example.com', connectionToken: 'tok',
+    wsRelayUrl: 'wss://new.example.com', tokenRelayUrl: 'wss://old.example.com', connectionToken: 'tok', clientId: 'cid',
   });
   expect(mainDialog().opts.content).toContain('this browser is paired to <code>wss://old.example.com</code>');
+});
+
+describe('the dialog argument of a button callback', () => {
+  const root = (value: string) => ({ querySelector: () => ({ value }) });
+  // Foundry v13 and later give the dialog. Foundry v12 gives its DOM element.
+  const shapes: Array<[string, (value: string) => any]> = [
+    ['v13', value => ({ element: root(value) })],
+    ['v12', value => root(value)],
+  ];
+
+  test.each(shapes)('Enter Code sends the code on %s', async (_version, shape) => {
+    settings.wsRelayUrl = 'wss://relay.example.com';
+    fetchImpl = async () => ({ ok: true, json: async () => ({ token: 'tok', clientId: 'cid' }) });
+    MockDialog.wait.mockImplementationOnce(async (opts?: any) => {
+      await opts.buttons.find((b: any) => b.action === 'connect').callback({}, {}, shape(' abc123 '));
+      return null;
+    });
+    press('pair');
+    await flush();
+    await flush();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).code).toBe('ABC123');
+    expect(settings.worldPairings['cid/world-1'].token).toBe('tok');
+  });
+
+  test.each(shapes)('Edit URL saves the URL on %s', async (_version, shape) => {
+    settings.wsRelayUrl = 'wss://relay.example.com';
+    MockDialog.wait.mockImplementationOnce(async (opts?: any) =>
+      opts.buttons.find((b: any) => b.action === 'save').callback({}, {}, shape('wss://new.example.com')));
+    await mainDialog().opts.buttons.find((b: any) => b.action === 'editUrl').callback();
+    expect(settings.wsRelayUrl).toBe('wss://new.example.com');
+  });
 });
 
 describe('Edit URL', () => {
@@ -182,6 +213,26 @@ describe('Unpair', () => {
     expect(fetchMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
     expect(settings.connectionToken).toBe('');
     expect((global as any).ui.notifications.warn).not.toHaveBeenCalled();
+  });
+
+  test('a world with its own pairing revokes that token, and keeps the other pairings', async () => {
+    const other = { token: 'theirs', relayUrl: 'wss://relay.example.com' };
+    settings.connectionToken = 'old';
+    settings.worldPairings = { 'cid/world-1': { token: 'mine', relayUrl: 'wss://own.example.com' }, other };
+    press('unpair');
+    await flush();
+    expect(fetchMock.mock.calls[0][0]).toBe('https://own.example.com/api/self-unpair');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ token: 'mine' });
+    expect(settings.worldPairings).toEqual({ 'cid/world-1': { token: '', relayUrl: '' }, other });
+    expect(settings.connectionToken).toBe('old');
+  });
+
+  test('the dialog shows the pairing status of this world', () => {
+    settings.worldPairings = { 'cid/world-1': { token: '', relayUrl: '' } };
+    expect(mainDialog().opts.content).toContain('Not paired');
+    settings.connectionToken = '';
+    settings.worldPairings = { 'cid/world-1': { token: 'mine', relayUrl: 'wss://relay.example.com' } };
+    expect(mainDialog().opts.content).not.toContain('Not paired');
   });
 
   test('the live socket closes before the relay gets the unpair request', async () => {

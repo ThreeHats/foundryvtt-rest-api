@@ -6,6 +6,7 @@ import { routers } from "./routers/all"
 import { Router } from "./routers/baseRouter";
 import { enableEventChannel, disableEventChannel } from "./eventChannels";
 import { normalizeRelayUrl, relayUrlChangedSincePairing } from "../utils/relayUrl";
+import { readPairing } from "../utils/pairingStore";
 
 // Re-exported for existing import sites. The implementation is in utils/relayUrl.
 export { normalizeRelayUrl, relayUrlChangedSincePairing };
@@ -16,7 +17,7 @@ export function initializeWebSocket() {
     // and its pin are client scope: per-browser, never broadcast, no other writer.
     const clientId = (game.settings.get(moduleId, SETTINGS.CLIENT_ID) as string) || "";
     const pairedUrl = (game.settings.get(moduleId, SETTINGS.PAIRED_RELAY_URL) as string) || "";
-    const token = (game.settings.get(moduleId, SETTINGS.CONNECTION_TOKEN) as string) || "";
+    const { token, relayUrl: tokenRelayUrl } = readPairing(clientId);
     const module = game.modules.get(moduleId) as FoundryRestApi;
 
     if (!wsRelayUrl) {
@@ -38,7 +39,7 @@ export function initializeWebSocket() {
 
     // The token goes only to the client-scope pinned URL: an Assistant GM can write
     // the world-scope URL and collect the token. A pinless pairing adopts the world value once.
-    let pinnedUrl = (game.settings.get(moduleId, SETTINGS.TOKEN_RELAY_URL) as string) || "";
+    let pinnedUrl = tokenRelayUrl;
     if (!pinnedUrl && pairedUrl) {
       pinnedUrl = pairedUrl;
       void game.settings.set(moduleId, SETTINGS.TOKEN_RELAY_URL, pinnedUrl);

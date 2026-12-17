@@ -16,6 +16,7 @@ import { remoteRequest, registerDelegateListener, type RemoteRequestOptions } fr
 import { searchIndex, INDEXED_TYPES } from "./utils/searchIndex";
 import { parseFilterString } from "./utils/search";
 import { normalizeRelayUrl } from "./utils/relayUrl";
+import { readPairing } from "./utils/pairingStore";
 
 Hooks.once("init", () => {
   for (let [name, data] of Object.entries(SETTINGS.GET_DEFAULT())) {
@@ -122,8 +123,8 @@ Hooks.once("ready", async () => {
   // Setup wizard. When the world is paired but this browser is not, probe first:
   // another GM can hold the single slot, and the prompt must then stay silent.
   if (game.user?.isGM && game.user?.role === 4) {
-    const localToken = (game.settings.get(moduleId, SETTINGS.CONNECTION_TOKEN) as string) || "";
     const clientId = (game.settings.get(moduleId, SETTINGS.CLIENT_ID) as string) || "";
+    const localToken = readPairing(clientId).token;
     const skip = !!game.user.getFlag(moduleId, FLAG_SKIP_SETUP_PROMPT);
 
     if (localToken && clientId) {
